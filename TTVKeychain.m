@@ -22,6 +22,7 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <string.h>
+#include <stdarg.h>
 #import <sys/socket.h>
 #import <sys/select.h>
 #import <netinet/in.h>
@@ -65,6 +66,54 @@ static void GroupAsk(NSString *s) {
     [gLock unlock];
     NSLog(@"[TTVKC] accessGroup 请求: %@", s);
 }
+
+#pragma mark - 统一时间线日志（v8）
+//
+//  目的：把登录失败的整条链路按时间串起来，任何一环都能单独看出来。
+//  分类：连接 / 地址 / HTTP / 弹窗 / 钥匙串 / 端口
+
+static NSMutableArray<NSString *> *gTimeline;   // 全部事件（带 T+ 时间戳）
+static NSMutableArray<NSString *> *gAddrCfg;    // 服务端地址/代理配置的每一次写入
+static NSMutableArray<NSString *> *gHang;       // HTTP 请求挂住 >8s
+static NSMutableArray<NSString *> *gAlert;      // 错误弹窗 / toast 文案 + 调用栈
+static NSMutableDictionary<NSString *, NSString *> *gDNS;  // 域名 → 解析结果
+static NSMutableArray<NSString *> *gDialHosts;  // 拨号过的域名（去重，供 DNS 复测）
+static CFAbsoluteTime gT0;
+
+static NSString *TS(void) {
+    if (gT0 <= 0) return @"T+??";
+    return [NSString stringWithFormat:@"T+%07.3f", CFAbsoluteTimeGetCurrent() - gT0];
+}
+
+static void Ev(NSString *cat, NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (!body) return;
+    NSString *line = [NSString stringWithFormat:@"%@ [%@] %@", TS(), cat, body];
+    LockInit();
+    [gLock lock];
+    if (!gTimeline) gTimeline = [NSMutableArray array];
+    [gTimeline addObject:line];
+    while (gTimeline.count > 200) [gTimeline removeObjectAtIndex:0];
+    [gLock unlock];
+    NSLog(@"[TTV] %@", line);
+}
+
+static void AddTo(NSMutableArray **arr, NSUInteger cap, NSString *s) {
+    if (!s.length) return;
+    LockInit();
+    [gLock lock];
+    if (!*arr) *arr = [NSMutableArray array];
+    [*arr addObject:[NSString stringWithFormat:@"%@ %@", TS(), s]];
+    while ((*arr).count > cap) [*arr removeObjectAtIndex:0];
+    [gLock unlock];
+}
+
+static void AddAddr(NSString *s)  { AddTo((NSMutableArray **)&gAddrCfg, 40, s);  Ev(@"地址", @"%@", s); }
+static void AddHang(NSString *s)  { AddTo((NSMutableArray **)&gHang, 20, s);     Ev(@"HTTP", @"%@", s); }
+static void AddAlert(NSString *s) { AddTo((NSMutableArray **)&gAlert, 12, s);    Ev(@"弹窗", @"%@", s); }
 
 #pragma mark - 判定
 
@@ -360,9 +409,10 @@ static void ConnLog(NSString *s) {
     [gLock lock];
     if (!gConn) gConn = [NSMutableArray array];
     [gConn addObject:s];
-    while (gConn.count > 16) [gConn removeObjectAtIndex:0];
+    while (gConn.count > 20) [gConn removeObjectAtIndex:0];
     [gLock unlock];
     NSLog(@"[TTVKC-conn] %@", s);
+    Ev(@"连接", @"%@", s);
 }
 
 // ---- 1. GCDAsyncSocket 拨号 ----
@@ -372,8 +422,21 @@ typedef BOOL (*FnConn2)(id, SEL, NSString *, uint16_t, NSError **);
 static FnConnTO oConnTO;
 static FnConn2  oConnErr;
 
+static void NoteDialHost(NSString *host) {
+    if (!host.length) return;
+    LockInit();
+    [gLock lock];
+    if (!gDialHosts) gDialHosts = [NSMutableArray array];
+    if (![gDialHosts containsObject:host]) {
+        [gDialHosts addObject:host];
+        while (gDialHosts.count > 12) [gDialHosts removeObjectAtIndex:0];
+    }
+    [gLock unlock];
+}
+
 static BOOL HConnTO(id self, SEL _cmd, NSString *host, uint16_t port, double t, NSError **err) {
     ConnLog([NSString stringWithFormat:@"拨号 %@:%u  timeout=%.1fs", host, (unsigned)port, t]);
+    NoteDialHost(host);
     BOOL ok = oConnTO ? oConnTO(self, _cmd, host, port, t, err) : NO;
     if (err && *err) ConnLog([NSString stringWithFormat:@"  └ 发起失败: %@",
                               (*err).localizedDescription]);
@@ -383,6 +446,7 @@ static BOOL HConnTO(id self, SEL _cmd, NSString *host, uint16_t port, double t, 
 
 static BOOL HConnErr(id self, SEL _cmd, NSString *host, uint16_t port, NSError **err) {
     ConnLog([NSString stringWithFormat:@"拨号 %@:%u", host, (unsigned)port]);
+    NoteDialHost(host);
     BOOL ok = oConnErr ? oConnErr(self, _cmd, host, port, err) : NO;
     if (err && *err) ConnLog([NSString stringWithFormat:@"  └ 发起失败: %@",
                               (*err).localizedDescription]);
@@ -556,17 +620,275 @@ static void StartTCPProbes(void) {
     });
 }
 
+// ---- 4. 服务端地址 / 代理配置写入日志 ----
+//
+//  TT 内置了一份兜底地址（addrs = ["lvs.52tt.com","121.36.98.27"]）。
+//  真正可用的地址由服务端下发后覆盖它。把每一次写入都记下来，
+//  就能判断「下发到底有没有成功」——这是这次最关键的一环。
+
+static void HookOneObjArg(Class c, SEL sel, BOOL isClassMethod, int kind);
+static void HookOwnMethods(Class c, NSArray<NSString *> *names, int kind);
+
+// kind: 1 地址配置 / 2 弹窗文案
+static void HookOneObjArg(Class c, SEL sel, BOOL isClassMethod, int kind) {
+    Class holder = isClassMethod ? object_getClass(c) : c;
+    if (!holder) return;
+    Method m = class_getInstanceMethod(holder, sel);
+    if (!m) return;
+    if (!gDoneMethods) gDoneMethods = [NSMutableSet set];
+    NSValue *key = [NSValue valueWithPointer:(const void *)m];
+    if ([gDoneMethods containsObject:key]) return;
+    NSMethodSignature *sig = isClassMethod ? [c methodSignatureForSelector:sel]
+                                          : [c instanceMethodSignatureForSelector:sel];
+    if (!sig) return;
+    const char *rt = sig.methodReturnType;
+    if (!rt || rt[0] != 'v') return;
+    if (sig.numberOfArguments != 3) return;
+    if ([sig getArgumentTypeAtIndex:2][0] != '@') return;
+
+    IMP orig = method_getImplementation(m);
+    SEL sel2 = sel;
+    Class cls = c;
+    BOOL isCls = isClassMethod;
+    IMP repl = imp_implementationWithBlock(^(id obj, id val) {
+        NSString *v = [val isKindOfClass:[NSString class]] ? (NSString *)val : [val description];
+        if (v.length > 500) v = [[v substringToIndex:500] stringByAppendingString:@"…"];
+        NSString *who = [NSString stringWithFormat:@"%c[%@ %@]",
+                         isCls ? '+' : '-', NSStringFromClass(cls), NSStringFromSelector(sel2)];
+        if (kind == 2) {
+            NSArray *st = [NSThread callStackSymbols];
+            NSUInteger n = MIN((NSUInteger)9, st.count);
+            NSString *frames = [[st subarrayWithRange:NSMakeRange(0, n)]
+                                componentsJoinedByString:@"\n      "];
+            AddAlert([NSString stringWithFormat:@"%@ = %@\n      栈:\n      %@", who, v, frames]);
+        } else {
+            AddAddr([NSString stringWithFormat:@"%@ = %@", who, v]);
+        }
+        ((void (*)(id, SEL, id))orig)(obj, sel2, val);
+    });
+    method_setImplementation(m, repl);
+    [gDoneMethods addObject:key];
+}
+
+static void ScanSetters(void) {
+    NSArray<NSString *> *names = @[
+        @"setAddrList:", @"setAddrs:", @"setAddr:", @"setAddresses:", @"setIpList:",
+        @"setProxyList:", @"setProxyId:", @"setHasSubEnv:", @"setSharedAccountProxy:",
+        @"setProxyHost:", @"setProxyPort:", @"setProxyURL:", @"setClusterName:",
+        @"setGwid:", @"setNodeId:", @"setMasterAddr:", @"setBackupAddr:"
+    ];
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(n + 1));
+    if (!list) return;
+    n = objc_getClassList(list, n);
+    for (int i = 0; i < n; i++) HookOwnMethods(list[i], names, 1);
+    free(list);
+    Ev(@"地址", @"地址/代理配置 setter 扫描完成（%d 个类）", n);
+}
+
+// ---- 5. DNS 解析实测 ----
+
+static NSString *ResolveAll(NSString *host) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    int rc = getaddrinfo(host.UTF8String, NULL, &hints, &res);
+    double cost = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+    if (rc != 0 || !res) {
+        NSString *e = [NSString stringWithUTF8String:gai_strerror(rc)];
+        return [NSString stringWithFormat:@"解析失败(%d %@) %.0fms", rc, e ?: @"?", cost];
+    }
+    NSMutableArray *ips = [NSMutableArray array];
+    for (struct addrinfo *p = res; p; p = p->ai_next) {
+        char buf[80] = {0};
+        if (p->ai_family == AF_INET) {
+            inet_ntop(AF_INET, &((struct sockaddr_in *)p->ai_addr)->sin_addr, buf, sizeof buf);
+        } else if (p->ai_family == AF_INET6) {
+            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)p->ai_addr)->sin6_addr, buf, sizeof buf);
+        } else continue;
+        NSString *x = [NSString stringWithUTF8String:buf];
+        if (x && ![ips containsObject:x]) [ips addObject:x];
+    }
+    freeaddrinfo(res);
+    NSString *r = ips.count ? [ips componentsJoinedByString:@","] : @"无记录";
+    return [NSString stringWithFormat:@"%@  (%.0fms)", r, cost];
+}
+
+static void RunDNSCheck(void) {
+    NSMutableArray *hosts = [NSMutableArray arrayWithArray:@[
+        @"lvs.52tt.com", @"node.52tt.com", @"api.52tt.com",
+        @"apiv2.52tt.com", @"anno.52tt.com", @"ios.ttyuyin.com"
+    ]];
+    LockInit();
+    [gLock lock];
+    for (NSString *h in gDialHosts) if (![hosts containsObject:h]) [hosts addObject:h];
+    [gLock unlock];
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        for (NSString *h in hosts) {
+            BOOL isIP = (h.length && [[h componentsSeparatedByString:@"."] count] == 4 &&
+                         [h rangeOfCharacterFromSet:[[NSCharacterSet decimalDigitCharacterSet]
+                            invertedSet]].location == NSNotFound);
+            NSString *r = isIP ? @"已是 IP，无需解析" : ResolveAll(h);
+            LockInit();
+            [gLock lock];
+            if (!gDNS) gDNS = [NSMutableDictionary dictionary];
+            gDNS[h] = r;
+            [gLock unlock];
+            Ev(@"DNS", @"%@ → %@", h, r);
+        }
+    });
+}
+
+// ---- 6. 连接成功回调 + 拨号目标采集 ----
+
+static void HookDidConnect(void) {
+    NSArray<NSString *> *sels = @[@"socket:didConnectToHost:port:"];
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(n + 1));
+    if (!list) return;
+    n = objc_getClassList(list, n);
+    NSUInteger hit = 0;
+    for (int i = 0; i < n; i++) {
+        Class c = list[i];
+        for (NSString *sn in sels) {
+            SEL s = NSSelectorFromString(sn);
+            Method m = class_getInstanceMethod(c, s);
+            if (!m) continue;
+            if (!gDoneMethods) gDoneMethods = [NSMutableSet set];
+            NSValue *key = [NSValue valueWithPointer:(const void *)m];
+            if ([gDoneMethods containsObject:key]) continue;
+            NSMethodSignature *sig = [c instanceMethodSignatureForSelector:s];
+            if (!sig || sig.numberOfArguments != 4) continue;
+            if ([sig getArgumentTypeAtIndex:2][0] != '@') continue;
+            IMP orig = method_getImplementation(m);
+            SEL ss = s;
+            IMP repl = imp_implementationWithBlock(^(id obj, id sock, NSString *host, uint16_t port) {
+                ConnLog([NSString stringWithFormat:@"已连上 %@:%u", host, (unsigned)port]);
+                ((void (*)(id, SEL, id, NSString *, uint16_t))orig)(obj, ss, sock, host, port);
+            });
+            method_setImplementation(m, repl);
+            [gDoneMethods addObject:key];
+            hit++;
+        }
+    }
+    free(list);
+    Ev(@"连接", @"didConnect 回调 hook %lu 处", (unsigned long)hit);
+}
+
+// ---- 7. HTTP 请求挂起检测（解释「只有 → 没有 ←」）----
+
+static void (*oResume)(id, SEL);
+static const void *kResumeStart = &kResumeStart;
+
+static void HResume(id self, SEL _cmd) {
+    if (!objc_getAssociatedObject(self, kResumeStart)) {
+        objc_setAssociatedObject(self, kResumeStart,
+                                 @(CFAbsoluteTimeGetCurrent()), OBJC_ASSOCIATION_RETAIN);
+        NSString *u = nil, *m = nil;
+        @try {
+            NSURLRequest *rq = [self valueForKey:@"originalRequest"];
+            u = rq.URL.absoluteString;
+            m = rq.HTTPMethod;
+        } @catch (__unused NSException *e) {}
+        if (u.length) {
+            Ev(@"HTTP", @"发起 %@ %@", m ?: @"?", u);
+            __weak id weakTask = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                id t = weakTask;
+                if (!t) return;
+                long st = -1;
+                @try { st = [[t valueForKey:@"state"] longValue]; } @catch (__unused NSException *e) {}
+                if (st == 0) AddHang([NSString stringWithFormat:@"挂住 >8s  %@ %@", m ?: @"?", u]);
+            });
+        }
+    }
+    if (oResume) oResume(self, _cmd);
+}
+
+static void InstallHTTPHangHook(void) {
+    Class c = NSClassFromString(@"NSURLSessionTask");
+    if (!c) return;
+    Method m = class_getInstanceMethod(c, @selector(resume));
+    if (!m || oResume) return;
+    oResume = (void (*)(id, SEL))method_getImplementation(m);
+    method_setImplementation(m, (IMP)HResume);
+    Ev(@"HTTP", @"已挂 NSURLSessionTask.resume（8s 挂起检测）");
+}
+
+// ---- 8. 错误弹窗 / toast 捕获（带调用栈）----
+
+// 只 hook「在这个类自己身上定义」的方法，避免把父类的方法（如 UIViewController.setTitle:）一起端了
+static void HookOwnMethods(Class c, NSArray<NSString *> *names, int kind) {
+    unsigned int cnt = 0;
+    Method *ms = class_copyMethodList(c, &cnt);
+    if (ms) {
+        for (unsigned int i = 0; i < cnt; i++) {
+            NSString *sn = NSStringFromSelector(method_getName(ms[i]));
+            if ([names containsObject:sn]) HookOneObjArg(c, method_getName(ms[i]), NO, kind);
+        }
+        free(ms);
+    }
+    Class meta = object_getClass(c);
+    ms = class_copyMethodList(meta, &cnt);
+    if (ms) {
+        for (unsigned int i = 0; i < cnt; i++) {
+            NSString *sn = NSStringFromSelector(method_getName(ms[i]));
+            if ([names containsObject:sn]) HookOneObjArg(c, method_getName(ms[i]), YES, kind);
+        }
+        free(ms);
+    }
+}
+
+static void HookAlertMessages(void) {
+    // 系统弹窗：只抓 UIAlertController 自己的 setMessage:
+    Class ac = NSClassFromString(@"UIAlertController");
+    if (ac) HookOwnMethods(ac, @[@"setMessage:"], 2);
+
+    NSArray<NSString *> *sels = @[
+        @"showToast:", @"makeToast:", @"showTip:", @"showMsg:", @"showInfo:",
+        @"showError:", @"showMessage:", @"showText:", @"showWithStatus:",
+        @"toast:", @"showToastMessage:", @"showErrorMessage:", @"showNotice:", @"showHint:"
+    ];
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(n + 1));
+    if (!list) return;
+    n = objc_getClassList(list, n);
+    NSUInteger hit = 0;
+    for (int i = 0; i < n; i++) {
+        Class c = list[i];
+        for (NSString *sn in sels) {
+            SEL s = NSSelectorFromString(sn);
+            if (class_getInstanceMethod(c, s)) { HookOneObjArg(c, s, NO, 2); hit++; }
+            if (class_getInstanceMethod(object_getClass(c), s)) { HookOneObjArg(c, s, YES, 2); hit++; }
+        }
+    }
+    free(list);
+    Ev(@"弹窗", @"弹窗/toast 方法 hook 命中 %lu 处", (unsigned long)hit);
+}
+
 #pragma mark - 报告
 
 static NSString *KCReport(void) {
     NSMutableString *s = [NSMutableString string];
-    NSArray *ask, *note, *conn;
-    NSDictionary *pb, *tcp;
+    NSArray *ask, *note, *conn, *timeline, *addrCfg, *hang, *alert;
+    NSDictionary *pb, *tcp, *dns;
     LockInit();
     [gLock lock];
     ask = [gGroupAsk copy] ?: @[];
     note = [gNote copy] ?: @[];
     conn = [gConn copy] ?: @[];
+    timeline = [gTimeline copy] ?: @[];
+    addrCfg = [gAddrCfg copy] ?: @[];
+    hang = [gHang copy] ?: @[];
+    alert = [gAlert copy] ?: @[];
+    dns = [gDNS copy] ?: @{};
     pb = [gProbe copy] ?: @{};
     tcp = [gTcp copy] ?: @{};
     [gLock unlock];
@@ -601,6 +923,33 @@ static NSString *KCReport(void) {
         for (NSString *k in keys) [s appendFormat:@"  %@ = %@\n", k, tcp[k]];
     }
 
+    [s appendString:@"\n【服务端下发地址 / 代理配置 · 每次写入】\n"];
+    if (!addrCfg.count) [s appendString:@"  (暂无写入。若一直是空 → 下发根本没到，App 只能用内置兜底地址)\n"];
+    for (NSString *x in addrCfg) [s appendFormat:@"  %@\n", x];
+
+    [s appendString:@"\n【DNS 解析实测】\n"];
+    if (!dns.count) [s appendString:@"  解析中…\n"];
+    else {
+        NSArray *keys = [[dns allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in keys) [s appendFormat:@"  %-16@ → %@\n", k, dns[k]];
+    }
+
+    [s appendString:@"\n【HTTP 挂住 · 有 → 没有 ←】\n"];
+    if (!hang.count) [s appendString:@"  (无)\n"];
+    for (NSString *x in hang) [s appendFormat:@"  %@\n", x];
+
+    [s appendString:@"\n【错误弹窗 / 文案 + 调用栈】\n"];
+    if (!alert.count) [s appendString:@"  (暂无。点登录失败后回来刷新)\n"];
+    for (NSString *x in alert) [s appendFormat:@"  %@\n", x];
+
+    [s appendString:@"\n【时间线 · 最近 60 条】\n"];
+    if (!timeline.count) [s appendString:@"  (暂无)\n"];
+    else {
+        NSUInteger from = timeline.count > 60 ? timeline.count - 60 : 0;
+        for (NSUInteger i = from; i < timeline.count; i++)
+            [s appendFormat:@"  %@\n", timeline[i]];
+    }
+
     [s appendString:@"\n【怎么看】\n"];
     [s appendString:@"  · 默认组 add=OK，KS98J4RYQ2 组 add=-34018 → 证书无原厂钥匙串组，已自动降级\n"];
     [s appendString:@"  · TT 请求组里出现 group.guildrealtimevoice.tt.com → App Group 也在用钥匙串\n"];
@@ -608,6 +957,8 @@ static NSString *KCReport(void) {
     [s appendString:@"  · 长连接有「拨号」且无断开、也没有后续登录 → 登录包发出去了没回应\n"];
     [s appendString:@"  · 完全没有「拨号」→ 连服务器地址列表都没拿到，卡在配置接口\n"];
     [s appendString:@"  · 端口实测「超时/拒绝」而 443 通 → 网关端口被网络阻断，需代理或换网\n"];
+    [s appendString:@"  · 地址配置一直为空 + 拨号对象是 lvs.52tt.com / 121.36.98.27 → 下发失败，用的是内置僵尸地址\n"];
+    [s appendString:@"  · DNS 里某域名「解析失败」→ 该域名在当前网络根本不存在，拨它必然超时\n"];
     return s;
 }
 
@@ -647,11 +998,18 @@ static void RetryPanelHook(int left) {
 
 __attribute__((constructor)) static void TTVKCInit(void) {
     @autoreleasepool {
+        gT0 = CFAbsoluteTimeGetCurrent();
+        Ev(@"启动", @"模块加载 bundle=%@ v%@", [[NSBundle mainBundle] bundleIdentifier],
+           [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"]);
         // 启动路径只做最小动作：不 dlopen、不读文件、不发请求。
         // dlopen Security 推迟到打开面板做自检时（SelfTest 内部会调 ResolveSecItem）。
         @try {
             InstallGroupNeutralizer();
+            Ev(@"启动", @"钥匙串 accessGroup 改写完成，共 %lu 个方法",
+               (unsigned long)gHookedClasses);
             RetryPanelHook(20);
+
+            InstallHTTPHangHook();
 
             // 长连接探针：GCDAsyncSocket 可能比本模块晚加载，分三次尝试，静默重试
             for (NSNumber *delay in @[@0.8, @2.0, @4.5]) {
@@ -659,20 +1017,31 @@ __attribute__((constructor)) static void TTVKCInit(void) {
                                    (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                                dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
                     @autoreleasepool {
-                        if (!oConnTO) InstallSocketHooks();
-                        if (!gDoneMethods) InstallConnDelegateHooks();
+                        if (!oConnTO)   InstallSocketHooks();
+                        if (!gDoneMethods) { InstallConnDelegateHooks(); HookDidConnect(); }
+                        static BOOL scanned = NO;
+                        if (!scanned) {
+                            scanned = YES;
+                            ScanSetters();
+                            HookAlertMessages();
+                        }
                     }
                 });
             }
 
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                StartProbes();
-                StartTCPProbes();
-            });
+            for (NSNumber *delay in @[@5.0, @9.0, @14.0, @20.0]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                   (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (delay.doubleValue < 5.5) { StartProbes(); StartTCPProbes(); }
+                    RunDNSCheck();
+                });
+            }
         } @catch (NSException *e) {
             KCLog([NSString stringWithFormat:@"初始化异常 %@", e.reason]);
+            Ev(@"启动", @"初始化异常 %@", e.reason);
         }
-        NSLog(@"[TTVKC] 模块已装（v7 长连接探针）");
+        NSLog(@"[TTVKC] 模块已装（v8 全链路日志）");
+        Ev(@"启动", @"模块已装 v8");
     }
 }
