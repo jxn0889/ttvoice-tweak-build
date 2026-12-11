@@ -184,25 +184,39 @@ static NSString *StName(OSStatus st) {
     return [NSString stringWithFormat:@"%d", (int)st];
 }
 
+// 不链接 Security.framework，所以 kSec* 常量要自己写。
+// 这些键名是 Security 框架的 ABI 常量字面量，十几年没变过。
+static NSString *const kC  = @"class";
+static NSString *const kGP = @"genp";
+static NSString *const kS  = @"svce";
+static NSString *const kA  = @"acct";
+static NSString *const kG  = @"agrp";
+static NSString *const kV  = @"v_Data";
+static NSString *const kP  = @"pdmn";
+static NSString *const kPU = @"ck";        // kSecAttrAccessibleAfterFirstUnlock
+static NSString *const kR  = @"r_Data";
+static NSString *const kML = @"m_Limit";
+static NSString *const kM1 = @"m_LimitOne";
+
 static NSString *SelfTest(NSString *group) {
     ResolveSecItem();
     if (!pAdd || !pCopy || !pDelete) return @"符号不可用";
     NSMutableDictionary *q = [NSMutableDictionary dictionary];
-    q[(__bridge id)kSecClass] = (__bridge id)kSecClassGenericPassword;
-    q[(__bridge id)kSecAttrService] = @"com.ttvoice.tweak.selftest";
-    q[(__bridge id)kSecAttrAccount] = @"probe";
-    if (group.length) q[(__bridge id)kSecAttrAccessGroup] = group;
+    q[kC] = kGP;
+    q[kS] = @"com.ttvoice.tweak.selftest";
+    q[kA] = @"probe";
+    if (group.length) q[kG] = group;
 
     pDelete((__bridge CFDictionaryRef)q);
 
     NSMutableDictionary *a = [q mutableCopy];
-    a[(__bridge id)kSecValueData] = [@"x" dataUsingEncoding:NSUTF8StringEncoding];
-    a[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlock;
+    a[kV] = [@"x" dataUsingEncoding:NSUTF8StringEncoding];
+    a[kP] = kPU;
     OSStatus stAdd = pAdd((__bridge CFDictionaryRef)a, NULL);
 
     NSMutableDictionary *rq = [q mutableCopy];
-    rq[(__bridge id)kSecReturnData] = @YES;
-    rq[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    rq[kR] = @YES;
+    rq[kML] = kM1;
     CFTypeRef out = NULL;
     OSStatus stCopy = (stAdd == 0) ? pCopy((__bridge CFDictionaryRef)rq, &out) : -1;
     if (out) CFRelease(out);
