@@ -101,7 +101,7 @@ static void Ev(NSString *cat, NSString *fmt, ...) {
     NSLog(@"[TTV] %@", line);
 }
 
-static void AddTo(NSMutableArray **arr, NSUInteger cap, NSString *s) {
+static void AddTo(NSMutableArray * __strong *arr, NSUInteger cap, NSString *s) {
     if (!s.length) return;
     LockInit();
     [gLock lock];
@@ -111,9 +111,9 @@ static void AddTo(NSMutableArray **arr, NSUInteger cap, NSString *s) {
     [gLock unlock];
 }
 
-static void AddAddr(NSString *s)  { AddTo((NSMutableArray **)&gAddrCfg, 40, s);  Ev(@"地址", @"%@", s); }
-static void AddHang(NSString *s)  { AddTo((NSMutableArray **)&gHang, 20, s);     Ev(@"HTTP", @"%@", s); }
-static void AddAlert(NSString *s) { AddTo((NSMutableArray **)&gAlert, 12, s);    Ev(@"弹窗", @"%@", s); }
+static void AddAddr(NSString *s)  { AddTo(&gAddrCfg, 40, s);  Ev(@"地址", @"%@", s); }
+static void AddHang(NSString *s)  { AddTo(&gHang, 20, s);     Ev(@"HTTP", @"%@", s); }
+static void AddAlert(NSString *s) { AddTo(&gAlert, 12, s);    Ev(@"弹窗", @"%@", s); }
 
 #pragma mark - 判定
 
