@@ -58,58 +58,7 @@ static void GroupAsk(NSString *s) {
     NSLog(@"[TTVKC] accessGroup 请求: %@", s);
 }
 
-#pragma mark - 类型编码校验（签名不对就不 hook，宁可不改也不崩）
-
-static BOOL EncIsSetter1(NSString *enc) {   // v24@0:8@16
-    if (!enc.length) return NO;
-    if (![enc containsString:@":8@16"]) return NO;
-    if ([enc containsString:@"@24"]) return NO;   // 有第二个对象参数，不是单参 setter
-    return YES;
-}
-
-static BOOL EncIsInit2(NSString *enc) {     // @32@0:8@16@24 或 v32@0:8@16@24
-    if (!enc.length) return NO;
-    return [enc containsString:@":8@16@24"];
-}
-
-#pragma mark - 找出「自己实现了该 selector」的所有类（不含继承来的）
-
-typedef void (*HookApply)(Class c, SEL sel, IMP orig);
-
-static NSUInteger EnumDefiningClasses(SEL sel, HookApply apply) {
-    int n = objc_getClassList(NULL, 0);
-    if (n <= 0) return 0;
-    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(n + 1));
-    if (!list) return 0;
-    n = objc_getClassList(list, n);
-    NSUInteger hit = 0;
-    for (int i = 0; i < n; i++) {
-        Class c = list[i];
-        unsigned int cnt = 0;
-        Method *ms = class_copyMethodList(c, &cnt);
-        if (!ms) continue;
-        for (unsigned int j = 0; j < cnt; j++) {
-            if (method_getName(ms[j]) == sel) {
-                IMP orig = method_getImplementation(ms[j]);
-                apply(c, sel, orig);
-                hit++;
-                break;
-            }
-        }
-        free(ms);
-    }
-    free(list);
-    return hit;
-}
-
-#pragma mark - 替换实现
-//
-//  致命细节（v5 闪退的原因，务必不要再犯）：
-//  不能用「一个全局变量存 orig IMP」然后去 hook 多个类。
-//  setAccessGroup: 在 TTSSKeychainQuery / DVSSKeychainQuery / YYKeychainItem /
-//  SEAKeyChainItemWrapper 等好几个类里各有各的实现，全局变量会被后一个类覆盖，
-//  前一个类的实例就会跳到别人的实现上执行 —— 实例变量布局不匹配，直接崩。
-//  正确做法：每个类用自己的 block 捕获自己的 orig，互不干扰。
+#pragma mark - 判定
 
 static BOOL ClassNameLooksKeychain(Class c) {
     const char *n = class_getName(c);
@@ -118,54 +67,165 @@ static BOOL ClassNameLooksKeychain(Class c) {
     return [s containsString:@"keychain"];
 }
 
-static void ApplySetter(Class c, SEL sel, IMP orig) {
-    if (!ClassNameLooksKeychain(c)) return;     // 只碰钥匙串相关类，避免误伤
-    Method m = class_getInstanceMethod(c, sel);
-    if (!m) return;
-    NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(m)];
-    if (!EncIsSetter1(enc)) return;
-
-    IMP repl = imp_implementationWithBlock(^(id self, id group) {
-        NSString *g = [group isKindOfClass:[NSString class]] ? (NSString *)group : nil;
-        if (g.length) {
-            GroupAsk([NSString stringWithFormat:@"%@ setAccessGroup:%@ → nil",
-                      NSStringFromClass([self class]), g]);
-        }
-        ((void (*)(id, SEL, id))orig)(self, sel, nil);
-    });
-    method_setImplementation(m, repl);
-    gHookedClasses++;
-    KCLog([NSString stringWithFormat:@"  hook -[%s setAccessGroup:]", class_getName(c)]);
+static BOOL SelLooksAccessGroup(SEL sel) {
+    NSString *s = [NSStringFromSelector(sel) lowercaseString];
+    if (![s containsString:@"accessgroup"]) return NO;
+    // 最后一个参数是 error 的不碰（那是 NSError**，置 nil 会改动语义）
+    if ([s hasSuffix:@"error"]) return NO;
+    return YES;
 }
 
-static void ApplyInit2(Class c, SEL sel, IMP orig) {
-    if (!ClassNameLooksKeychain(c)) return;     // 只碰钥匙串相关类
-    Method m = class_getInstanceMethod(c, sel);
-    if (!m) return;
-    NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(m)];
-    if (!EncIsInit2(enc)) return;
+#pragma mark - 日志
 
-    IMP repl = imp_implementationWithBlock(^(id self, id a, id group) {
-        NSString *g = [group isKindOfClass:[NSString class]] ? (NSString *)group : nil;
-        if (g.length) {
-            GroupAsk([NSString stringWithFormat:@"%@ initWithIdentifier:accessGroup:%@ → nil",
-                      NSStringFromClass([self class]), g]);
+static void NoteGroup(id self, SEL sel, id group) {
+    NSString *g = [group isKindOfClass:[NSString class]] ? (NSString *)group : nil;
+    if (!g.length) return;
+    GroupAsk([NSString stringWithFormat:@"%@ %@ → %@ → 置 nil",
+              NSStringFromClass([self class]), NSStringFromSelector(sel), g]);
+}
+
+#pragma mark - 替换实现（每个方法各自捕获自己的 orig，互不干扰）
+//
+//  致命细节：绝不能用「一个全局变量存 orig IMP」去 hook 多个类/多个方法。
+//  后一次 hook 会覆盖全局变量，前面的方法调用时就会跳进别人的实现 ——
+//  参数个数和实例变量布局都不匹配，直接崩。
+//  这里每个 IMP 都是独立的 block，orig 与 sel 各自捕获。
+
+static IMP MakeRepl(IMP orig, SEL sel, NSUInteger argc, char rt) {
+    if (rt == '@') {
+        switch (argc) {
+        case 1:
+            return imp_implementationWithBlock(^(id s, id a) {
+                NoteGroup(s, sel, a);
+                return ((id (*)(id, SEL, id))orig)(s, sel, nil);
+            });
+        case 2:
+            return imp_implementationWithBlock(^(id s, id a, id b) {
+                NoteGroup(s, sel, b);
+                return ((id (*)(id, SEL, id, id))orig)(s, sel, a, nil);
+            });
+        case 3:
+            return imp_implementationWithBlock(^(id s, id a, id b, id c) {
+                NoteGroup(s, sel, c);
+                return ((id (*)(id, SEL, id, id, id))orig)(s, sel, a, b, nil);
+            });
+        case 4:
+            return imp_implementationWithBlock(^(id s, id a, id b, id c, id d) {
+                NoteGroup(s, sel, d);
+                return ((id (*)(id, SEL, id, id, id, id))orig)(s, sel, a, b, c, nil);
+            });
         }
-        return ((id (*)(id, SEL, id, id))orig)(self, sel, a, nil);
-    });
-    method_setImplementation(m, repl);
-    gHookedClasses++;
-    KCLog([NSString stringWithFormat:@"  hook -[%s initWithIdentifier:accessGroup:]", class_getName(c)]);
+    } else if (rt == 'v') {
+        switch (argc) {
+        case 1:
+            return imp_implementationWithBlock(^(id s, id a) {
+                NoteGroup(s, sel, a);
+                ((void (*)(id, SEL, id))orig)(s, sel, nil);
+            });
+        case 2:
+            return imp_implementationWithBlock(^(id s, id a, id b) {
+                NoteGroup(s, sel, b);
+                ((void (*)(id, SEL, id, id))orig)(s, sel, a, nil);
+            });
+        case 3:
+            return imp_implementationWithBlock(^(id s, id a, id b, id c) {
+                NoteGroup(s, sel, c);
+                ((void (*)(id, SEL, id, id, id))orig)(s, sel, a, b, nil);
+            });
+        case 4:
+            return imp_implementationWithBlock(^(id s, id a, id b, id c, id d) {
+                NoteGroup(s, sel, d);
+                ((void (*)(id, SEL, id, id, id, id))orig)(s, sel, a, b, c, nil);
+            });
+        }
+    } else if (rt == 'c' || rt == 'B') {
+        switch (argc) {
+        case 1:
+            return imp_implementationWithBlock(^(id s, id a) {
+                NoteGroup(s, sel, a);
+                return ((BOOL (*)(id, SEL, id))orig)(s, sel, nil);
+            });
+        case 2:
+            return imp_implementationWithBlock(^(id s, id a, id b) {
+                NoteGroup(s, sel, b);
+                return ((BOOL (*)(id, SEL, id, id))orig)(s, sel, a, nil);
+            });
+        case 3:
+            return imp_implementationWithBlock(^(id s, id a, id b, id c) {
+                NoteGroup(s, sel, c);
+                return ((BOOL (*)(id, SEL, id, id, id))orig)(s, sel, a, b, nil);
+            });
+        case 4:
+            return imp_implementationWithBlock(^(id s, id a, id b, id c, id d) {
+                NoteGroup(s, sel, d);
+                return ((BOOL (*)(id, SEL, id, id, id, id))orig)(s, sel, a, b, c, nil);
+            });
+        }
+    }
+    return NULL;
+}
+
+// 扫描一个类（实例方法或类方法）里所有「带 accessGroup 参数」的方法
+static NSUInteger HookOneList(Class c, BOOL isClassMethod) {
+    Class holder = isClassMethod ? object_getClass(c) : c;
+    if (!holder) return 0;
+    if (isClassMethod && !class_isMetaClass(holder)) return 0;
+    unsigned int cnt = 0;
+    Method *ms = class_copyMethodList(holder, &cnt);
+    if (!ms) return 0;
+
+    NSUInteger n = 0;
+    for (unsigned int i = 0; i < cnt; i++) {
+        SEL sel = method_getName(ms[i]);
+        if (!SelLooksAccessGroup(sel)) continue;
+
+        NSMethodSignature *sig = isClassMethod ? [c methodSignatureForSelector:sel]
+                                               : [c instanceMethodSignatureForSelector:sel];
+        if (!sig) continue;
+        NSUInteger total = sig.numberOfArguments;
+        if (total < 3 || total > 6) continue;      // 对象参数 1..4 个
+        BOOL allObj = YES;
+        for (NSUInteger k = 2; k < total; k++) {
+            if ([sig getArgumentTypeAtIndex:k][0] != '@') { allObj = NO; break; }
+        }
+        if (!allObj) continue;
+        const char *rt = sig.methodReturnType;
+        if (!rt) continue;
+
+        IMP orig = method_getImplementation(ms[i]);
+        IMP repl = MakeRepl(orig, sel, total - 2, rt[0]);
+        if (!repl) continue;
+        method_setImplementation(ms[i], repl);
+        n++;
+        KCLog([NSString stringWithFormat:@"  hook %c[%s %@] 参数 %lu 个 返回 %c",
+               isClassMethod ? '+' : '-', class_getName(c),
+               NSStringFromSelector(sel), (unsigned long)(total - 2), rt[0]]);
+    }
+    free(ms);
+    return n;
 }
 
 #pragma mark - 安装
 
 static void InstallGroupNeutralizer(void) {
     @try {
-        NSUInteger a = EnumDefiningClasses(@selector(setAccessGroup:), ApplySetter);
-        NSUInteger b = EnumDefiningClasses(NSSelectorFromString(@"initWithIdentifier:accessGroup:"), ApplyInit2);
-        KCLog([NSString stringWithFormat:@"accessGroup 修正已装 setAccessGroup:=%lu init2=%lu",
-               (unsigned long)a, (unsigned long)b]);
+        int n = objc_getClassList(NULL, 0);
+        if (n <= 0) return;
+        Class *list = (Class *)malloc(sizeof(Class) * (size_t)(n + 1));
+        if (!list) return;
+        n = objc_getClassList(list, n);
+
+        NSUInteger total = 0;
+        for (int i = 0; i < n; i++) {
+            Class c = list[i];
+            if (!ClassNameLooksKeychain(c)) continue;
+            total += HookOneList(c, NO);
+            total += HookOneList(c, YES);
+        }
+        free(list);
+        gHookedClasses = total;
+        KCLog([NSString stringWithFormat:@"accessGroup 参数修正已装，共改写 %lu 个方法",
+               (unsigned long)total]);
     } @catch (NSException *e) {
         KCLog([NSString stringWithFormat:@"安装异常 %@", e.reason]);
     }
@@ -296,7 +356,8 @@ static NSString *KCReport(void) {
     for (NSString *x in ask) [s appendFormat:@"  %@\n", x];
 
     [s appendString:@"\n【模块动作】\n"];
-    [s appendFormat:@"  已改写的类数 : %lu\n", (unsigned long)gHookedClasses];
+    [s appendFormat:@"  已改写的方法数 : %lu（凡是最后一个参数是 accessGroup 的，都换成 nil）\n",
+        (unsigned long)gHookedClasses];
     for (NSString *x in note) [s appendFormat:@"  %@\n", x];
 
     [s appendString:@"\n【连通性】\n"];
