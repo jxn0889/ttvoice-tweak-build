@@ -22,6 +22,14 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <string.h>
+#import <sys/socket.h>
+#import <sys/select.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <netdb.h>
+#import <fcntl.h>
+#import <errno.h>
+#import <math.h>
 
 #pragma mark - 事件缓冲
 
@@ -332,17 +340,235 @@ static void StartProbes(void) {
         ProbeHost(h);
 }
 
+#pragma mark - 长连接探针（v7）
+//
+//  静态分析结论（对 6.65.3 解密二进制）：
+//    · 登录不走 HTTPS —— 2452 个 RPC 方法里没有 Login/Auth，NSURLProtocol 永远抓不到
+//    · TT 自建长连接：字符串 "connection didConnectToHost %@ port %d"、
+//      "didReceiveData cmd %d seq %d streamId %d requestLength %lu"、JCE 服务地址模型
+//      (ip / port / isTest / dbid / priority)，客户端为 GCDAsyncSocket
+//    · "网络不可用" = 本地化键 err_def_network，即长连接没连上或握手无响应
+//
+//  所以这一段只做「记录」，一个字节都不改：拨号目标 host:port、成功/断开事件、
+//  以及候选端口的原始 TCP 可达性。目标只有一个 —— 把 -100005 定位到具体环节。
+
+static NSMutableArray<NSString *> *gConn;
+
+static void ConnLog(NSString *s) {
+    if (!s.length) return;
+    LockInit();
+    [gLock lock];
+    if (!gConn) gConn = [NSMutableArray array];
+    [gConn addObject:s];
+    while (gConn.count > 16) [gConn removeObjectAtIndex:0];
+    [gLock unlock];
+    NSLog(@"[TTVKC-conn] %@", s);
+}
+
+// ---- 1. GCDAsyncSocket 拨号 ----
+
+typedef BOOL (*FnConnTO)(id, SEL, NSString *, uint16_t, double, NSError **);
+typedef BOOL (*FnConn2)(id, SEL, NSString *, uint16_t, NSError **);
+static FnConnTO oConnTO;
+static FnConn2  oConnErr;
+
+static BOOL HConnTO(id self, SEL _cmd, NSString *host, uint16_t port, double t, NSError **err) {
+    ConnLog([NSString stringWithFormat:@"拨号 %@:%u  timeout=%.1fs", host, (unsigned)port, t]);
+    BOOL ok = oConnTO ? oConnTO(self, _cmd, host, port, t, err) : NO;
+    if (err && *err) ConnLog([NSString stringWithFormat:@"  └ 发起失败: %@",
+                              (*err).localizedDescription]);
+    else if (!ok) ConnLog(@"  └ 发起失败(无 error)");
+    return ok;
+}
+
+static BOOL HConnErr(id self, SEL _cmd, NSString *host, uint16_t port, NSError **err) {
+    ConnLog([NSString stringWithFormat:@"拨号 %@:%u", host, (unsigned)port]);
+    BOOL ok = oConnErr ? oConnErr(self, _cmd, host, port, err) : NO;
+    if (err && *err) ConnLog([NSString stringWithFormat:@"  └ 发起失败: %@",
+                              (*err).localizedDescription]);
+    return ok;
+}
+
+static BOOL InstallSocketHooks(void) {
+    Class c = NSClassFromString(@"GCDAsyncSocket");
+    if (!c) return NO;
+    Method m1 = class_getInstanceMethod(c, @selector(connectToHost:onPort:withTimeout:error:));
+    if (m1 && !oConnTO) {
+        oConnTO = (FnConnTO)method_getImplementation(m1);
+        method_setImplementation(m1, (IMP)HConnTO);
+        ConnLog(@"hook -[GCDAsyncSocket connectToHost:onPort:withTimeout:error:]");
+    }
+    Method m2 = class_getInstanceMethod(c, @selector(connectToHost:onPort:error:));
+    if (m2 && !oConnErr) {
+        oConnErr = (FnConn2)method_getImplementation(m2);
+        method_setImplementation(m2, (IMP)HConnErr);
+        ConnLog(@"hook -[GCDAsyncSocket connectToHost:onPort:error:]");
+    }
+    return YES;
+}
+
+// ---- 2. 连接事件回调（成功 / 被踢 / 断开原因）----
+//
+//  只处理「返回值 void 且参数全是对象」或零参的回调，其它一律跳过，
+//  避免 ABI 不符（如带 uint16_t port 的 didConnectToHost:port:）。
+
+static NSMutableSet *gDoneMethods;
+
+static void HookVoidLog(Class c, SEL sel, NSString *tag) {
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return;
+    if (!gDoneMethods) gDoneMethods = [NSMutableSet set];
+    NSValue *key = [NSValue valueWithPointer:(const void *)m];
+    if ([gDoneMethods containsObject:key]) return;      // 继承来的同一 Method 只包一次
+    NSMethodSignature *sig = [c instanceMethodSignatureForSelector:sel];
+    if (!sig) return;
+    const char *rt = sig.methodReturnType;
+    if (!rt || rt[0] != 'v') return;
+    NSUInteger n = sig.numberOfArguments;
+    if (n < 2 || n > 4) return;
+    for (NSUInteger i = 2; i < n; i++)
+        if ([sig getArgumentTypeAtIndex:i][0] != '@') return;
+
+    IMP orig = method_getImplementation(m);
+    SEL s = sel;
+    IMP repl = nil;
+    if (n == 2) {
+        repl = imp_implementationWithBlock(^(id obj) {
+            ConnLog([NSString stringWithFormat:@"事件 %@", NSStringFromSelector(s)]);
+            ((void (*)(id, SEL))orig)(obj, s);
+        });
+    } else if (n == 3) {
+        repl = imp_implementationWithBlock(^(id obj, id a) {
+            NSString *d = [a isKindOfClass:[NSError class]]
+                ? [(NSError *)a localizedDescription] : [a description];
+            ConnLog([NSString stringWithFormat:@"事件 %@ %@", NSStringFromSelector(s), d ?: @"(nil)"]);
+            ((void (*)(id, SEL, id))orig)(obj, s, a);
+        });
+    } else {
+        repl = imp_implementationWithBlock(^(id obj, id a, id b) {
+            ConnLog([NSString stringWithFormat:@"事件 %@ %@ %@", NSStringFromSelector(s), a, b]);
+            ((void (*)(id, SEL, id, id))orig)(obj, s, a, b);
+        });
+    }
+    if (!repl) return;
+    method_setImplementation(m, repl);
+    [gDoneMethods addObject:key];
+}
+
+static void InstallConnDelegateHooks(void) {
+    NSArray<NSString *> *sels = @[
+        @"connectionCoreDidConnect",
+        @"connectionCoreWillConnect",
+        @"connectionCoreDidDisconnect:",
+        @"connectionCoreDidReceiveSessionTimeout",
+        @"connectionDidDisconnectWithError:",
+        @"socketDidDisconnect:withError:"
+    ];
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(n + 1));
+    if (!list) return;
+    n = objc_getClassList(list, n);
+    NSUInteger hit = 0;
+    for (int i = 0; i < n; i++) {
+        Class c = list[i];
+        for (NSString *sn in sels) {
+            if (class_getInstanceMethod(c, NSSelectorFromString(sn))) {
+                HookVoidLog(c, NSSelectorFromString(sn), @"事件");
+                hit++;
+            }
+        }
+    }
+    free(list);
+    ConnLog([NSString stringWithFormat:@"连接事件 hook 命中 %lu 处", (unsigned long)hit]);
+}
+
+// ---- 3. 原始 TCP 端口可达性（不经过任何 hook，独立 socket 实测）----
+
+static NSMutableDictionary<NSString *, NSString *> *gTcp;
+static NSUInteger gTcpStarted;
+
+static NSString *TCPProbeOnce(NSString *host, int port, int sec) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char ps[8];
+    snprintf(ps, sizeof ps, "%d", port);
+    if (getaddrinfo(host.UTF8String, ps, &hints, &res) != 0 || !res) return @"DNS 失败";
+
+    NSString *result = @"超时";
+    for (struct addrinfo *p = res; p; p = p->ai_next) {
+        int fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (fd < 0) continue;
+        int fl = fcntl(fd, F_GETFL, 0);
+        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int r = connect(fd, p->ai_addr, (socklen_t)p->ai_addrlen);
+        if (r == 0) { result = @"已连接"; close(fd); break; }
+        if (errno == EINPROGRESS) {
+            fd_set w;
+            FD_ZERO(&w);
+            FD_SET(fd, &w);
+            struct timeval tv;
+            tv.tv_sec = sec;
+            tv.tv_usec = 0;
+            int rv = select(fd + 1, NULL, &w, NULL, &tv);
+            if (rv > 0) {
+                int soerr = 0;
+                socklen_t len = sizeof soerr;
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &len);
+                if (soerr == 0) { result = @"已连接"; close(fd); break; }
+                result = [NSString stringWithFormat:@"拒绝(%d)", soerr];
+            } else {
+                result = rv == 0 ? @"超时" : [NSString stringWithFormat:@"select错误(%d)", errno];
+            }
+        } else {
+            result = [NSString stringWithFormat:@"错误(%d)", errno];
+        }
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return result;
+}
+
+static void StartTCPProbes(void) {
+    if (gTcpStarted++) return;
+    NSArray<NSArray *> *targets = @[
+        @[@"api.52tt.com",    @8888],
+        @[@"api.52tt.com",    @443],
+        @[@"node.52tt.com",   @8888],
+        @[@"node.52tt.com",   @9566],
+        @[@"apiv2.52tt.com",  @443],
+        @[@"ios.ttyuyin.com", @8888]
+    ];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        for (NSArray *t in targets) {
+            NSString *host = t[0];
+            int port = [t[1] intValue];
+            NSString *r = TCPProbeOnce(host, port, 4);
+            NSString *k = [NSString stringWithFormat:@"%@:%d", host, port];
+            LockInit();
+            [gLock lock];
+            if (!gTcp) gTcp = [NSMutableDictionary dictionary];
+            gTcp[k] = r;
+            [gLock unlock];
+        }
+    });
+}
+
 #pragma mark - 报告
 
 static NSString *KCReport(void) {
     NSMutableString *s = [NSMutableString string];
-    NSArray *ask, *note;
-    NSDictionary *pb;
+    NSArray *ask, *note, *conn;
+    NSDictionary *pb, *tcp;
     LockInit();
     [gLock lock];
     ask = [gGroupAsk copy] ?: @[];
     note = [gNote copy] ?: @[];
+    conn = [gConn copy] ?: @[];
     pb = [gProbe copy] ?: @{};
+    tcp = [gTcp copy] ?: @{};
     [gLock unlock];
 
     [s appendString:@"\n\n【钥匙串自检 · 本机】\n"];
@@ -364,10 +590,24 @@ static NSString *KCReport(void) {
     if (!pb.count) [s appendString:@"  探测中…\n"];
     else for (NSString *k in pb) [s appendFormat:@"  %@ = %@\n", k, pb[k]];
 
+    [s appendString:@"\n【长连接探针 · 登录的真正通道】\n"];
+    if (!conn.count) [s appendString:@"  (暂无。登录走自建 TCP 长连接，点一次登录再刷新)\n"];
+    for (NSString *x in conn) [s appendFormat:@"  %@\n", x];
+
+    [s appendString:@"\n【原始 TCP 端口实测】\n"];
+    if (!tcp.count) [s appendString:@"  探测中…\n"];
+    else {
+        NSArray *keys = [[tcp allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *k in keys) [s appendFormat:@"  %@ = %@\n", k, tcp[k]];
+    }
+
     [s appendString:@"\n【怎么看】\n"];
     [s appendString:@"  · 默认组 add=OK，KS98J4RYQ2 组 add=-34018 → 证书无原厂钥匙串组，已自动降级\n"];
     [s appendString:@"  · TT 请求组里出现 group.guildrealtimevoice.tt.com → App Group 也在用钥匙串\n"];
-    [s appendString:@"  · 降级后仍登录失败 → 换真开发者账号自建 App ID 才是终点\n"];
+    [s appendString:@"  · 长连接有「拨号」但随后「事件 didDisconnect」→ 握手/服务端校验拒绝\n"];
+    [s appendString:@"  · 长连接有「拨号」且无断开、也没有后续登录 → 登录包发出去了没回应\n"];
+    [s appendString:@"  · 完全没有「拨号」→ 连服务器地址列表都没拿到，卡在配置接口\n"];
+    [s appendString:@"  · 端口实测「超时/拒绝」而 443 通 → 网关端口被网络阻断，需代理或换网\n"];
     return s;
 }
 
@@ -412,11 +652,27 @@ __attribute__((constructor)) static void TTVKCInit(void) {
         @try {
             InstallGroupNeutralizer();
             RetryPanelHook(20);
+
+            // 长连接探针：GCDAsyncSocket 可能比本模块晚加载，分三次尝试，静默重试
+            for (NSNumber *delay in @[@0.8, @2.0, @4.5]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                   (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                    @autoreleasepool {
+                        if (!oConnTO) InstallSocketHooks();
+                        if (!gDoneMethods) InstallConnDelegateHooks();
+                    }
+                });
+            }
+
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ StartProbes(); });
+                           dispatch_get_main_queue(), ^{
+                StartProbes();
+                StartTCPProbes();
+            });
         } @catch (NSException *e) {
             KCLog([NSString stringWithFormat:@"初始化异常 %@", e.reason]);
         }
-        NSLog(@"[TTVKC] 模块已装（v5.1 每类独立 orig，仅 keychain 类）");
+        NSLog(@"[TTVKC] 模块已装（v7 长连接探针）");
     }
 }
