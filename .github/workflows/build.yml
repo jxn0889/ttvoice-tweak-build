@@ -27,12 +27,16 @@ jobs:
             -dynamiclib \
             -miphoneos-version-min=13.0 \
             -isysroot "$SDK" \
-            -Wl,-no_fixup_chains \
-            -framework UIKit -framework Foundation -framework Security \
+            -framework UIKit -framework Foundation \
             TTVoiceTweak.m TTVKeychain.m -o TTVoiceTweak.dylib
           file TTVoiceTweak.dylib
           lipo -info TTVoiceTweak.dylib
-          otool -l TTVoiceTweak.dylib | grep -A4 __interpose || echo "WARN: 无 __interpose 段"
+          echo "--- 校验：不得出现 __interpose 段 ---"
+          if otool -l TTVoiceTweak.dylib | grep -q __interpose; then echo "ERROR: 仍存在 __interpose"; exit 1; fi
+          echo "OK: 无 __interpose"
+          echo "--- 校验：不得链接 Security.framework ---"
+          if otool -L TTVoiceTweak.dylib | grep -q Security.framework; then echo "ERROR: 仍链接 Security"; exit 1; fi
+          echo "OK: 未链接 Security"
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
