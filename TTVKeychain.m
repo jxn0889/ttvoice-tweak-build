@@ -103,57 +103,72 @@ static NSUInteger EnumDefiningClasses(SEL sel, HookApply apply) {
 }
 
 #pragma mark - 替换实现
+//
+//  致命细节（v5 闪退的原因，务必不要再犯）：
+//  不能用「一个全局变量存 orig IMP」然后去 hook 多个类。
+//  setAccessGroup: 在 TTSSKeychainQuery / DVSSKeychainQuery / YYKeychainItem /
+//  SEAKeyChainItemWrapper 等好几个类里各有各的实现，全局变量会被后一个类覆盖，
+//  前一个类的实例就会跳到别人的实现上执行 —— 实例变量布局不匹配，直接崩。
+//  正确做法：每个类用自己的 block 捕获自己的 orig，互不干扰。
 
-static void (*gOrigSetGroup)(id, SEL, id);
-static Class gSetGroupClass;
-
-static void HSetGroup(id self, SEL _cmd, id group) {
-    NSString *g = [group isKindOfClass:[NSString class]] ? (NSString *)group : nil;
-    if (g.length) {
-        GroupAsk([NSString stringWithFormat:@"setAccessGroup: %@ → 置 nil", g]);
-    }
-    if (gOrigSetGroup) gOrigSetGroup(self, _cmd, nil);
-    else {
-        // 兜底：直接把属性置 nil（SSKeychain 的实现就是 _accessGroup = group）
-        @try { [self setValue:nil forKey:@"accessGroup"]; } @catch (__unused NSException *e) {}
-    }
+static BOOL ClassNameLooksKeychain(Class c) {
+    const char *n = class_getName(c);
+    if (!n) return NO;
+    NSString *s = [[NSString stringWithUTF8String:n] lowercaseString];
+    return [s containsString:@"keychain"];
 }
 
 static void ApplySetter(Class c, SEL sel, IMP orig) {
+    if (!ClassNameLooksKeychain(c)) return;     // 只碰钥匙串相关类，避免误伤
     Method m = class_getInstanceMethod(c, sel);
-    NSString *enc = m ? [NSString stringWithUTF8String:method_getTypeEncoding(m)] : nil;
+    if (!m) return;
+    NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(m)];
     if (!EncIsSetter1(enc)) return;
-    gOrigSetGroup = (void (*)(id, SEL, id))orig;
-    gSetGroupClass = c;
-    method_setImplementation(m, (IMP)HSetGroup);
-    gHookedClasses++;
-}
 
-static IMP gOrigInit2;
-static void HInit2(id self, SEL _cmd, id a, id group) {
-    NSString *g = [group isKindOfClass:[NSString class]] ? (NSString *)group : nil;
-    if (g.length) {
-        GroupAsk([NSString stringWithFormat:@"initWithIdentifier:accessGroup: %@ → 置 nil", g]);
-    }
-    if (gOrigInit2) ((id (*)(id, SEL, id, id))gOrigInit2)(self, _cmd, a, nil);
+    IMP repl = imp_implementationWithBlock(^(id self, id group) {
+        NSString *g = [group isKindOfClass:[NSString class]] ? (NSString *)group : nil;
+        if (g.length) {
+            GroupAsk([NSString stringWithFormat:@"%@ setAccessGroup:%@ → nil",
+                      NSStringFromClass([self class]), g]);
+        }
+        ((void (*)(id, SEL, id))orig)(self, sel, nil);
+    });
+    method_setImplementation(m, repl);
+    gHookedClasses++;
+    KCLog([NSString stringWithFormat:@"  hook -[%s setAccessGroup:]", class_getName(c)]);
 }
 
 static void ApplyInit2(Class c, SEL sel, IMP orig) {
+    if (!ClassNameLooksKeychain(c)) return;     // 只碰钥匙串相关类
     Method m = class_getInstanceMethod(c, sel);
-    NSString *enc = m ? [NSString stringWithUTF8String:method_getTypeEncoding(m)] : nil;
+    if (!m) return;
+    NSString *enc = [NSString stringWithUTF8String:method_getTypeEncoding(m)];
     if (!EncIsInit2(enc)) return;
-    gOrigInit2 = orig;
-    method_setImplementation(m, (IMP)HInit2);
+
+    IMP repl = imp_implementationWithBlock(^(id self, id a, id group) {
+        NSString *g = [group isKindOfClass:[NSString class]] ? (NSString *)group : nil;
+        if (g.length) {
+            GroupAsk([NSString stringWithFormat:@"%@ initWithIdentifier:accessGroup:%@ → nil",
+                      NSStringFromClass([self class]), g]);
+        }
+        return ((id (*)(id, SEL, id, id))orig)(self, sel, a, nil);
+    });
+    method_setImplementation(m, repl);
     gHookedClasses++;
+    KCLog([NSString stringWithFormat:@"  hook -[%s initWithIdentifier:accessGroup:]", class_getName(c)]);
 }
 
 #pragma mark - 安装
 
 static void InstallGroupNeutralizer(void) {
-    NSUInteger a = EnumDefiningClasses(@selector(setAccessGroup:), ApplySetter);
-    NSUInteger b = EnumDefiningClasses(NSSelectorFromString(@"initWithIdentifier:accessGroup:"), ApplyInit2);
-    KCLog([NSString stringWithFormat:@"accessGroup 修正已装 setAccessGroup:=%lu init2=%lu",
-           (unsigned long)a, (unsigned long)b]);
+    @try {
+        NSUInteger a = EnumDefiningClasses(@selector(setAccessGroup:), ApplySetter);
+        NSUInteger b = EnumDefiningClasses(NSSelectorFromString(@"initWithIdentifier:accessGroup:"), ApplyInit2);
+        KCLog([NSString stringWithFormat:@"accessGroup 修正已装 setAccessGroup:=%lu init2=%lu",
+               (unsigned long)a, (unsigned long)b]);
+    } @catch (NSException *e) {
+        KCLog([NSString stringWithFormat:@"安装异常 %@", e.reason]);
+    }
 }
 
 #pragma mark - 钥匙串自检（直接调 dlsym 拿到的真函数，不经过 interpose）
@@ -331,11 +346,16 @@ static void RetryPanelHook(int left) {
 
 __attribute__((constructor)) static void TTVKCInit(void) {
     @autoreleasepool {
-        ResolveSecItem();
-        InstallGroupNeutralizer();
-        RetryPanelHook(20);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ StartProbes(); });
-        NSLog(@"[TTVKC] 模块已装（低风险版，无 interpose）");
+        // 启动路径只做最小动作：不 dlopen、不读文件、不发请求。
+        // dlopen Security 推迟到打开面板做自检时（SelfTest 内部会调 ResolveSecItem）。
+        @try {
+            InstallGroupNeutralizer();
+            RetryPanelHook(20);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ StartProbes(); });
+        } @catch (NSException *e) {
+            KCLog([NSString stringWithFormat:@"初始化异常 %@", e.reason]);
+        }
+        NSLog(@"[TTVKC] 模块已装（v5.1 每类独立 orig，仅 keychain 类）");
     }
 }
