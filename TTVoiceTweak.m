@@ -2,7 +2,7 @@
 //  TTVoiceTweak.m — TT语音 环境诊断版（纯 Objective-C）
 //  目标：com.yiyou.tt 6.65.3
 //
-//  本版不做任何业务功能，只做两件事：
+//  本版不做业务功能，只做两件事：
 //    1) 读出当前实际生效的签名环境：Bundle ID、App Group 是否可用、有无描述文件/收据
 //    2) 对 TT 的关键域名做真实网络探测，打印 HTTP 状态码或系统错误码
 //
@@ -45,7 +45,7 @@ static NSString *TTVAuditEnvironment(void) {
     [s appendFormat:@"  %@\n", groupID];
     if (gu) {
         [s appendFormat:@"    容器 URL     : %@\n", gu.path];
-        BOOL canWrite = [[NSFileManager defaultManager] isWritableFileContentsAtPath:gu.path];
+        BOOL canWrite = [[NSFileManager defaultManager] isWritableFileAtPath:gu.path];
         [s appendFormat:@"    可写         : %@\n", canWrite ? @"是" : @"否"];
     } else {
         [s appendString:@"    容器 URL     : nil  ← 证书没有这个 App Group 授权\n"];
@@ -182,7 +182,6 @@ static NSArray<NSString *> *TTVProbeTargets(void) {
 }
 
 @end
-
 #pragma mark - 长按触发
 
 @interface TTVPanel : NSObject <UIGestureRecognizerDelegate>
