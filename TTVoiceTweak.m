@@ -5704,10 +5704,16 @@ static void TTVWalkViews(UIView *v, int depth, void (^blk)(UIView *, int)) {
     for (UIView *sv in [v.subviews copy]) TTVWalkViews(sv, depth + 1, blk);
 }
 
+// 截图里那个小标签是两行：「1人」换行「下麦」，所以只看第一行
 static BOOL TTVTextIsCountLabel(NSString *t) {
-    if (t.length < 2 || t.length > 5) return NO;
-    if (![t hasSuffix:@"人"]) return NO;
-    NSString *num = [t substringToIndex:t.length - 1];
+    if (![t isKindOfClass:[NSString class]] || !t.length) return NO;
+    NSString *first = [[t componentsSeparatedByCharactersInSet:
+                        [NSCharacterSet newlineCharacterSet]] firstObject] ?: t;
+    first = [first stringByReplacingOccurrencesOfString:@" " withString:@""];
+    first = [first stringByReplacingOccurrencesOfString:@"　" withString:@""];
+    if (first.length < 2 || first.length > 5) return NO;
+    if (![first hasSuffix:@"人"]) return NO;
+    NSString *num = [first substringToIndex:first.length - 1];
     if (!num.length) return NO;
     for (NSUInteger i = 0; i < num.length; i++) {
         unichar c = [num characterAtIndex:i];
@@ -5744,7 +5750,10 @@ static void TTVRefreshFeedAnchors(void) {
                 for (int i = 0; i < 5 && p; i++) {
                     CGRect pr = CGRectZero;
                     @try { pr = [p convertRect:p.bounds toView:kw]; } @catch (NSException *e) { break; }
-                    if (pr.size.width > 140 && pr.size.height >= 20 && pr.size.height <= 96) {
+                    BOOL sane = (pr.size.width > 140 && pr.size.width < WB.size.width - 6 &&
+                                 pr.size.height >= 20 && pr.size.height <= 110 &&
+                                 CGRectGetMaxY(pr) < WB.size.height * 0.78);
+                    if (sane) {
                         member = pr;
                         memberOK = YES;
                         break;
@@ -5909,8 +5918,14 @@ static void TTVRefreshFeedAnchors(void) {
         TTVRefreshFeedAnchors();
         if (!GuestFeedOn()) return;
         if (!gFeedScreenOK) {
-            TLog(ChStat, @"公屏锚点没找到（这条进房消息只在面板名单里显示）");
-            return;
+            if (!IsInVoiceRoom()) return;
+            UIWindow *kw = KeyWin();
+            if (!kw) return;
+            CGRect WB = kw.bounds;
+            gFeedScreenRect = CGRectMake(8, WB.size.height * 0.50,
+                                         WB.size.width - 76, WB.size.height * 0.30);
+            gFeedScreenOK = YES;
+            TLog(ChStat, @"公屏锚点未测到，按经验位置兜底显示");
         }
 
         NSString *nick = d[@"n"];
