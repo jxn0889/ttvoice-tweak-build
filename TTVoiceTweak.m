@@ -2738,6 +2738,18 @@ static void HidePanel(void);
     close.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:close];
 
+    // 顶部拖拽把手：上部有一块可抓区域，往下拖就能关，不用非要去点「关闭」两个字
+    UIView *grab = [UIView new];
+    grab.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.32];
+    grab.layer.cornerRadius = 2.5;
+    grab.layer.cornerCurve = kCACornerCurveContinuous;
+    grab.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:grab];
+    UIPanGestureRecognizer *drag =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanelDrag:)];
+    [grab addGestureRecognizer:drag];
+    grab.userInteractionEnabled = YES;
+
     UIButton *refresh = [UIButton buttonWithType:UIButtonTypeSystem];
     [refresh setTitle:@"刷新" forState:UIControlStateNormal];
     refresh.titleLabel.font = [UIFont systemFontOfSize:15];
@@ -2769,6 +2781,11 @@ static void HidePanel(void);
         [header.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [header.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
         [header.heightAnchor constraintEqualToConstant:48],
+
+        [grab.bottomAnchor constraintEqualToAnchor:header.topAnchor constant:-6],
+        [grab.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [grab.widthAnchor constraintEqualToConstant:44],
+        [grab.heightAnchor constraintEqualToConstant:5],
 
         [title.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
         [title.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
@@ -2804,6 +2821,27 @@ static void HidePanel(void);
 }
 
 - (void)onClose { HidePanel(); }
+
+- (void)onPanelDrag:(UIPanGestureRecognizer *)g {
+    CGFloat dy = [g translationInView:self.view].y;
+    if (dy < 0) dy = 0;
+    if (g.state == UIGestureRecognizerStateChanged) {
+        self.view.transform = CGAffineTransformMakeTranslation(0, dy);
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateEnded ||
+        g.state == UIGestureRecognizerStateCancelled) {
+        if (dy > 110) {
+            HidePanel();
+        } else {
+            [UIView animateWithDuration:0.22 delay:0
+                                options:UIViewAnimationOptionCurveEaseOut
+                             animations:^{
+                self.view.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }
+    }
+}
 
 - (void)onResetFeat {
     ResetFeatConfig();
@@ -3725,8 +3763,8 @@ static void HidePanel(void) {
     gPanelClosing = YES;
     CGFloat h = w.bounds.size.height > 0 ? w.bounds.size.height
                                          : [UIScreen mainScreen].bounds.size.height;
-    // 向下滑出：跟打开时对称，关闭也是「慢慢」的，不是一瞬间消失
-    vc.view.transform = CGAffineTransformIdentity;
+    // 向下滑出：跟打开时对称，关闭也是「慢慢」的，不是一瞬间消失。
+    // 注意不要先归零 transform：用户往下拖到一半松手时，会从当前位置继续滑，不会跳回顶部。
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut
                      animations:^{
         vc.view.transform = CGAffineTransformMakeTranslation(0, h);
