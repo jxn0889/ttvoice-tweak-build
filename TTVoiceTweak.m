@@ -3146,7 +3146,7 @@ static void HidePanel(void);
         [self fakeRow:18], [self fakeRow:19], [self fakeRow:20], [self fakeRow:21],
     ]);
 
-    UILabel *note = RowLabel(@"点右边的数字直接改；填 -1 表示这一项不伪装。等级三项默认 100（最高）。"装扮 / 背景 / 气泡填 1 以上生效，0 或 -1 表示不改。"所有数据只改本机显示，服务器和别人看到的仍是真实值。",
+    UILabel *note = RowLabel(@"点右边的数字直接改；填 -1 表示这一项不伪装。等级三项默认 100（最高）。装扮 / 背景 / 气泡填 1 以上生效，0 或 -1 表示不改。所有数据只改本机显示，服务器和别人看到的仍是真实值。",
                              11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     note.numberOfLines = 0;
     UIView *noteCard = Card(@"说明", @[note]);
@@ -3552,7 +3552,7 @@ static void HidePanel(void);
         [self pickRow:2006 title:@"神秘人等级" sub:@"身份卡上的等级数字"],
     ]);
 
-    UILabel *note = RowLabel(@"图标全部用 TT 安装包自带的那套（超级玩家 lv8 / SVIP lv8 / noble_1~9 / "神秘人勋章），并把 TT 的“未开通”图标换成“已开通”，所以主页、个人卡、"房间公屏上显示的是原生图标，不是自己画的。别人看不到，权益也不会真的生效。",
+    UILabel *note = RowLabel(@"图标全部用 TT 安装包自带的那套（超级玩家 lv8 / SVIP lv8 / noble_1~9 / 神秘人勋章），并把 TT 的“未开通”图标换成“已开通”，所以主页、个人卡、房间公屏上显示的是原生图标，不是自己画的。别人看不到，权益也不会真的生效。",
                              11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     note.numberOfLines = 0;
     UIView *noteCard = Card(@"说明", @[note]);
@@ -3908,7 +3908,7 @@ static void HidePanel(void);
                  16, UIFontWeightSemibold, [UIColor labelColor]),
         RowLabel([NSString stringWithFormat:@"红钻      %@", FmtNum(WalletDiamond())],
                  16, UIFontWeightSemibold, [UIColor labelColor]),
-        [self walletHint:@"这两个数字只存在这台手机上。T豆不是真钱，加多少都不扣款，"送礼也不产生任何真实消费。"],
+        [self walletHint:@"这两个数字只存在这台手机上。T豆不是真钱，加多少都不扣款，送礼也不产生任何真实消费。"],
         ButtonRow(@"修改伪T豆数量…", self, @selector(onWalletEditCoin)),
         ButtonRow(@"修改红钻数量…", self, @selector(onWalletEditDiamond)),
         ButtonRow(@"+10,000 伪T豆 / +1,000 红钻（本地加）", self, @selector(onWalletTopUp)),
@@ -3919,7 +3919,7 @@ static void HidePanel(void);
         RowLabel([NSString stringWithFormat:@"已选：%@   单价 %@ T豆   ×%ld",
                   WalletGiftName(), FmtNum(WalletGiftPrice()), (long)gWalletGiftCount],
                  13, UIFontWeightMedium, [UIColor labelColor]),
-        [self walletHint:@"房间右下角打开 HUD 后再送，特效会叠在房间画面上。"整段动画在本机渲染，不发送给任何人。"],
+        [self walletHint:@"房间右下角打开 HUD 后再送，特效会叠在房间画面上。整段动画在本机渲染，不发送给任何人。"],
         ButtonRow(@"选择礼物…", self, @selector(onWalletPickGift)),
         ButtonRow(@"修改连击数量…", self, @selector(onWalletEditCount)),
         ButtonRow(@"送出（扣伪T豆 + 播本地特效）", self, @selector(onWalletSend)),
@@ -3927,7 +3927,7 @@ static void HidePanel(void);
 
     [stack addArrangedSubview:Card(@"贵族特权 · 伪T豆购买", @[
         RowLabel(WalletRankLine(), 13, UIFontWeightMedium, [UIColor labelColor]),
-        [self walletHint:@"买完只在本机显示：主页头像旁、贵族卡、称号位会跟着变。"服务器没有你的贵族记录，别人看不到，专属礼物/折扣也不会真的生效。"],
+        [self walletHint:@"买完只在本机显示：主页头像旁、贵族卡、称号位会跟着变。服务器没有你的贵族记录，别人看不到，专属礼物/折扣也不会真的生效。"],
         ButtonRow(@"购买 / 升级爵位…", self, @selector(onWalletBuyRank)),
         ButtonRow(@"重设贵族值", self, @selector(onWalletResetRankValue)),
         ButtonRow(@"重设剩余天数…", self, @selector(onWalletResetRankDays)),
@@ -3943,7 +3943,7 @@ static void HidePanel(void);
 
     [stack addArrangedSubview:Card(@"本地进房 · 真实主页缓存", @[
         RowLabel(WalletGuestStat(), 12.5, UIFontWeightRegular, [UIColor secondaryLabelColor]),
-        [self walletHint:@"观众全部来自你浏览过的别人主页（自动缓存，自己主页不算）。"人数自己填，来的人按缓存随机取，1~2.5 秒一个，"只在本地公屏飘屏和 HUD 名单里出现。"],
+        [self walletHint:@"观众全部来自你浏览过的别人主页（自动缓存，自己主页不算）。人数自己填，来的人按缓存随机取，1~2.5 秒一个，只在本地公屏飘屏和 HUD 名单里出现。"],
         ButtonRow(@"设定进房人数并开始…", self, @selector(onWalletGuestCount)),
         ButtonRow(@"再放 10 个进来", self, @selector(onWalletGuestStart)),
         ButtonRow(@"停止进房", self, @selector(onWalletGuestStop)),
@@ -3951,7 +3951,7 @@ static void HidePanel(void);
     ]));
 
     [stack addArrangedSubview:Card(@"房间 HUD", @[
-        [self walletHint:@"房间右下角一个小胶囊：余额 + 在线人数。点开就能抱上麦、给管理员、"闭麦、开麦，状态只在本机。插件面板本身：长按屏幕 0.75 秒。"],
+        [self walletHint:@"房间右下角一个小胶囊：余额 + 在线人数。点开就能抱上麦、给管理员、闭麦、开麦，状态只在本机。插件面板本身：长按屏幕 0.75 秒。"],
         SwitchRow(@"显示房间 HUD", @"不碰服务器，只改本机显示", WalletHudVisible(), 9301,
                   self, @selector(onWalletSwitch:)),
         ButtonRow(@"刷新 HUD", self, @selector(onWalletRefreshHud)),
@@ -4891,8 +4891,8 @@ static NSInteger SeatMicCount(void) {
     [self layoutIfNeeded];
 }
 
-// 关键：HUD 是全屏的，如果不重写 hitTest，它会把整个房间的点击全吞掉。
-// 这里只让「胶囊」和「展开卡片」两块区域接收触摸，其余一律返回 nil 直接穿透。
+// 关键：HUD 是全屏的，不重写 hitTest 会把整个房间的点击全吞掉。
+// 这里只让「胶囊」和「展开卡片」接收触摸，其余返回 nil 直接穿透。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.01 || !self.isUserInteractionEnabled) return nil;
     if (_card && !_card.hidden && CGRectContainsPoint(_card.frame, point)) {
