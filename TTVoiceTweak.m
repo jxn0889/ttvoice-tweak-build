@@ -1163,7 +1163,7 @@ static UIImage *LookBadge(NSString *title, NSInteger style) {
         CGRect box = CGRectMake(1.5, 1.5, sz.width - 3, sz.height - 3);
         UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:box
                                                          cornerRadius:(sz.height - 3) / 2.0];
-        [c saveGState];
+        CGContextSaveGState(c);
         [p addClip];
         CGColorSpaceRef sp = CGColorSpaceCreateDeviceRGB();
         CGColorRef cols[2] = { c1.CGColor, c2.CGColor };
@@ -1173,7 +1173,7 @@ static UIImage *LookBadge(NSString *title, NSInteger style) {
         CGGradientRelease(g);
         CFRelease(arr);
         CGColorSpaceRelease(sp);
-        [c restoreGState];
+        CGContextRestoreGState(c);
 
         [[UIColor colorWithWhite:1 alpha:0.45] setStroke];
         p.lineWidth = 1.2;
