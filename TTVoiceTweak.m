@@ -978,7 +978,22 @@ static void InstallFakeHooks(void) {
         InstallFakeU32(u, "followingCount", @"ttvc_fake_follow", FeatProfileFake);
         InstallFakeU32(u, "postCount",      @"ttvc_fake_posts",  FeatProfileFake);
         InstallFakeU32(u, "likeCount",      @"ttvc_fake_likes",  FeatProfileFake);
-        InstallFakeU32(u, "vipLevel",       @"ttvc_fake_vip",    FeatProfileFake);
+        // 会员标识等级：直接跟外观页的「会员等级 1-8」走，不再受伪装开关影响
+        {
+            SEL vs = sel_registerName("vipLevel");
+            Method vm = NULL;
+            if (OwnMethod(u, vs, &vm) && !MethodTaken(vm, @"-[TTUGCUserInfo vipLevel] → 会员等级")) {
+                method_setImplementation(vm, imp_implementationWithBlock(^uint32_t(id self) {
+                    if (gLookMember >= 1) return (uint32_t)LookMemberLv();
+                    if (FeatOn(FeatProfileFake)) {
+                        NSInteger v = FakeInt(@"ttvc_fake_vip");
+                        if (v > 0) return (uint32_t)v;
+                    }
+                    return (uint32_t)0;
+                }));
+                gFeatHook[FeatProfileFake]++;
+            }
+        }
         InstallFakeStr(u, "nickName",       @"ttvc_fake_nick",   FeatProfileFake);
         InstallFakeStr(u, "signature",      @"ttvc_fake_sign",   FeatProfileFake);
         // TT号 / ID：account 是唯一账号，displayAccount 是主页展示用的那个
@@ -1207,6 +1222,7 @@ static NSString *const kLookNobleTitles[9] = {
 #define kLookNobleTitleCount 9
 
 static NSInteger gLookMember;        // 0 关 / 1 超级玩家 / 2 SVIP / 3 年费 SVIP
+static NSInteger gLookMemberLevel;   // 会员标识等级 1..8（包内 lv1-8 官方图标）
 static NSInteger gLookNoble;         // 0 关 / 1..8 称号
 static NSInteger gLookNobleValue;    // 贵族值
 static NSInteger gLookNobleDays;     // 剩余天数
@@ -1243,6 +1259,9 @@ static void LookSetStr(NSString *key, NSString *v) {
 static void LookLoad(void) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     gLookMember = [u integerForKey:@"ttvc_look_member"];
+    gLookMemberLevel = [u integerForKey:@"ttvc_look_member_level"];
+    if (gLookMemberLevel < 1) gLookMemberLevel = 8;
+    if (gLookMemberLevel > 8) gLookMemberLevel = 8;
     gLookNoble = [u integerForKey:@"ttvc_look_noble"];
     if (gLookNoble < 0 || gLookNoble >= kLookNobleTitleCount) gLookNoble = 0;
     gLookNobleValue = [u integerForKey:@"ttvc_look_noble_value"];
@@ -1273,7 +1292,7 @@ static NSString *LookNobleTitle(NSInteger lv) {
 }
 
 /// 本地渲染徽章：渐变底 + 皇冠（或面具）+ 文字，全部 Core Graphics 画出来
-static UIImage *LookBadge(NSString *title, NSInteger style) {
+__attribute__((unused)) static UIImage *LookBadge(NSString *title, NSInteger style) {
     static NSMutableDictionary *cache;
     if (!cache) cache = [NSMutableDictionary dictionary];
     NSString *key = [NSString stringWithFormat:@"%ld|%@", (long)style, title];
@@ -1364,29 +1383,31 @@ static UIImage *LookRealImage(NSString *name) {
     } @catch (NSException *e) { return nil; }
 }
 
-// 全部用 TT 自己的图：超级玩家 ic_profile_superplayer_lv8，SVIP img_personal_info_vip_lv8_s，
-// 贵族 noble_1..noble_9，神秘人 ic_mysterymen_medal。取不到才退回本地绘制。
+// 全部用 TT 安装包里的真图，取不到就返回 nil（宁可不显示，也不画假的）：
+//   超级玩家 / SVIP / 年费 SVIP → ic_profile_superplayer_lv1..8
+//   贵族 → noble_1..9 / big_noble_1..9
+//   神秘人 → ic_mysterymen_medal
+static NSInteger LookMemberLv(void) {
+    NSInteger lv = gLookMemberLevel;
+    if (lv < 1) lv = 1;
+    if (lv > 8) lv = 8;
+    return lv;
+}
+
 static UIImage *LookMemberImage(void) {
     if (gLookMember <= 0) return nil;
-    if (gLookMember == TTMemberSuperPlayer) {
-        UIImage *i = LookRealImage(@"ic_profile_superplayer_lv8");
-        return i ?: LookBadge(@"超级玩家", 1);
-    }
-    UIImage *i = LookRealImage(@"img_personal_info_vip_lv8_s");
-    if (i) return i;
-    return LookBadge((gLookMember == TTMemberYearSVIP ? @"年费SVIP" : @"SVIP"), 2);
+    return LookRealImage([NSString stringWithFormat:@"ic_profile_superplayer_lv%ld", (long)LookMemberLv()]);
 }
 
 static UIImage *LookNobleImage(void) {
     if (gLookNoble <= 0) return nil;
-    UIImage *i = LookRealImage([NSString stringWithFormat:@"noble_%ld", (long)gLookNoble]);
-    return i ?: LookBadge(LookNobleTitle(gLookNoble), 4);
+    NSInteger lv = gLookNoble > 9 ? 9 : gLookNoble;
+    return LookRealImage([NSString stringWithFormat:@"noble_%ld", (long)lv]);
 }
 
 static UIImage *LookMysteryImage(void) {
     if (!gLookMystery) return nil;
-    UIImage *i = LookRealImage(@"ic_mysterymen_medal");
-    return i ?: LookBadge(@"神秘人", 5);
+    return LookRealImage(@"ic_mysterymen_medal");
 }
 
 /// 文本替换：只认非常具体的文案，避免误伤别的倒计时 / 数字
@@ -1566,7 +1587,11 @@ static void ShowLookView(BOOL on) {
 }
 
 static void ApplyLookVisible(void) {
-    ShowLookView(gLookChip || gLookCard);
+    // v20：用户明确不要「徽章浮层 / 贵族卡浮层」这两块自绘兜底，这里永久关闭。
+    // 主页该显示什么，全交给 TT 自己的视图 + 官方图标。
+    gLookChip = NO;
+    gLookCard = NO;
+    ShowLookView(NO);
 }
 
 #pragma mark 外观 hook：图片替换 + 状态位
@@ -1577,35 +1602,50 @@ static NSString *TTVImageTarget(NSString *name) {
     if (!gLookTextOn || !name.length || name.length >= 64) return nil;
     NSString *n = [name lowercaseString];
     NSString *target = nil;
+    NSInteger lv = LookMemberLv();
 
-    if (gLookMember >= 1 &&
-        ([n containsString:@"superplayer"] || [n containsString:@"super_player"])) {
-        target = (gLookMember == TTMemberSuperPlayer) ? @"ic_profile_superplayer_lv8"
-                                                      : @"img_personal_info_vip_lv8_s";
-    } else if (gLookMember >= 1 && [n containsString:@"vip_lv"]) {
-        // 超级玩家 / SVIP / 年费：全部映射到最高档那张，位图尺寸与原生一致
-        target = (gLookMember == TTMemberSuperPlayer) ? @"ic_profile_superplayer_lv8"
-                                                      : @"img_personal_info_vip_lv8_s";
-    } else if (gLookMember >= 1 && [n containsString:@"room_vip"]) {
-        target = @"img_room_vip_lv8";
-    } else if (gLookMember >= 1 && [n containsString:@"public_screen_vip"]) {
-        target = @"img_room_public_screen_vip_lv8";
-    } else if (gLookNoble > 0 && [n containsString:@"noble"]) {
-        NSInteger lv = gLookNoble > 9 ? 9 : gLookNoble;
-        if ([n containsString:@"big_noble"]) {
-            target = [NSString stringWithFormat:@"big_noble_%ld", (long)lv];
-        } else if ([n containsString:@"no"] || [n containsString:@"0_5"]) {
-            target = [NSString stringWithFormat:@"noble_%ld", (long)lv];
-        } else {
-            target = [NSString stringWithFormat:@"noble_%ld", (long)lv];
+    if (gLookMember >= 1) {
+        // 个人主页那块会员标识：超级玩家 / SVIP / 年费 SVIP 都请求同一个槽位，
+        // 包内只有 ic_profile_superplayer_lv1..8 这 8 张真图（ic_profile_svip_lv* 是下载资源，
+        // 本地没有），所以统一按「等级对等级」映射，绝不再用普通 VIP 那张冒充 SVIP。
+        if ([n hasPrefix:@"ic_profile_superplayer_lv"] ||
+            [n hasPrefix:@"ic_profile_svip_lv"] ||
+            [n isEqualToString:@"ic_profile_superplayer_no"] ||
+            [n hasPrefix:@"img_personal_info_vip_lv"]) {
+            target = [NSString stringWithFormat:@"ic_profile_superplayer_lv%ld", (long)lv];
         }
-    } else if (gLookMystery && [n containsString:@"mystery"]) {
+        // 房间 / 公屏 / 麦位名牌上的会员等级条：同样等级对等级
+        else if ([n hasPrefix:@"img_room_vip_lv"]) {
+            target = [NSString stringWithFormat:@"img_room_vip_lv%ld", (long)lv];
+        }
+        else if ([n hasPrefix:@"img_room_public_screen_vip_lv"]) {
+            target = [NSString stringWithFormat:@"img_room_public_screen_vip_lv%ld", (long)lv];
+        }
+        else if ([n hasPrefix:@"ic_entertainmentroom_seat_name_vip_lv"] && lv >= 3 &&
+                 ![n containsString:@"_bg"] && ![n containsString:@"_diamond"]) {
+            target = [NSString stringWithFormat:@"ic_entertainmentroom_seat_name_vip_lv%ld", (long)lv];
+        }
+        else if ([n hasPrefix:@"img_entertainmentroom_seat_name_vip_lv"] && lv <= 2 &&
+                 ![n containsString:@"_bg"] && ![n containsString:@"_diamond"]) {
+            target = [NSString stringWithFormat:@"img_entertainmentroom_seat_name_vip_lv%ld", (long)lv];
+        }
+    }
+
+    if (!target.length && gLookNoble > 0) {
+        NSInteger nl = gLookNoble > 9 ? 9 : gLookNoble;
+        if ([n hasPrefix:@"big_noble_"]) {
+            target = [NSString stringWithFormat:@"big_noble_%ld", (long)nl];
+        } else if ([n hasPrefix:@"noble_"]) {
+            target = [NSString stringWithFormat:@"noble_%ld", (long)nl];
+        }
+    }
+
+    if (!target.length && gLookMystery && [n containsString:@"mystery"]) {
         if ([n containsString:@"medal"])      target = @"ic_mysterymen_medal";
         else if ([n containsString:@"card"])  target = @"ic_mysterymen_personal_card";
         else if ([n containsString:@"person"])target = @"img_mysterymen_person";
         else if ([n containsString:@"title"]) target = @"img_mysterymen_personal_title";
         else if ([n containsString:@"head"])  target = @"head_mysterymen";
-        else if ([n containsString:@"no"])    target = @"ic_mysterymen_medal";
     }
 
     if (target.length && ![target.lowercaseString isEqualToString:n]) return target;
@@ -1691,7 +1731,7 @@ static void InstallLookHooks(void) {
         });
         InstallFakeBool(lv, "isSuperPlayer", ^BOOL { return gLookMember >= 1; });
         InstallFakeBool(lv, "isYearMember", ^BOOL { return gLookMember == TTMemberYearSVIP; });
-        InstallFakeU64(lv, "spLevel", ^uint64_t { return gLookMember >= 1 ? 9 : 0; });
+        InstallFakeU64(lv, "spLevel", ^uint64_t { return gLookMember >= 1 ? (uint64_t)LookMemberLv() : 0; });
     } else gHookMiss++;
 
     Class sp = objc_getClass("TTSuperPlayer");
@@ -1699,7 +1739,7 @@ static void InstallLookHooks(void) {
         InstallFakeBool(sp, "isSuperPlayerActive", ^BOOL { return gLookMember >= 1; });
         InstallFakeBool(sp, "isYearMembership", ^BOOL { return gLookMember == TTMemberYearSVIP; });
         InstallFakeU64(sp, "getVipStatus", ^uint64_t { return gLookMember >= 1 ? 1 : 0; });
-        InstallFakeU64(sp, "getLevel", ^uint64_t { return gLookMember >= 1 ? 9 : 0; });
+        InstallFakeU64(sp, "getLevel", ^uint64_t { return gLookMember >= 1 ? (uint64_t)LookMemberLv() : 0; });
         InstallFakeU64(sp, "getEntryStatus", ^uint64_t { return gLookMember >= 1 ? 1 : 0; });
     }
 
@@ -1710,6 +1750,26 @@ static void InstallLookHooks(void) {
         InstallFakeU64(ni, "value", ^uint64_t { return gLookNoble > 0 ? (uint64_t)gLookNobleValue : 0; });
         InstallFakeU64(ni, "keepValue", ^uint64_t { return gLookNoble > 0 ? (uint64_t)gLookNobleValue : 0; });
         InstallFakeBool(ni, "visible", ^BOOL { return gLookNoble > 0; });
+        // Swift 侧有的地方读 fLevel（float）和 infoVersion（>0 才认为有数据），
+        // 这两个类型不是标准的 unsigned long long，直接手动挂。
+        {
+            SEL fs = sel_registerName("fLevel");
+            Method fm = NULL;
+            if (OwnMethod(ni, fs, &fm)) {
+                method_setImplementation(fm, imp_implementationWithBlock(^float(id self) {
+                    return gLookNoble > 0 ? (float)gLookNoble : 0.0f;
+                }));
+                gHookOK++;
+            }
+            SEL is = sel_registerName("infoVersion");
+            Method im = NULL;
+            if (OwnMethod(ni, is, &im)) {
+                method_setImplementation(im, imp_implementationWithBlock(^uint32_t(id self) {
+                    return gLookNoble > 0 ? 1u : 0u;
+                }));
+                gHookOK++;
+            }
+        }
     }
 
     // 神秘人：身份 / 权限 / 到期时间
@@ -1806,7 +1866,10 @@ static void InstallProfileFallback(void) {
         method_setImplementation(nm, imp_implementationWithBlock(^id(id self) {
             id v = ((id (*)(id, SEL))orig)(self, nsel);
             if (v) return v;
-            if (!FeatOn(FeatProfileFake) || gLookNoble <= 0) return nil;
+            // v20：以前这里被 FeatProfileFake（主页数据伪装）挡着，
+            // 只要那个开关没开，贵族等级开多高页面都不显示贵族位。
+            // 现在只看「贵族称号是否开启了」。
+            if (gLookNoble <= 0) return nil;
             static id cached;
             if (!cached) cached = LookMakeNobleInfo();
             return cached;
@@ -2168,15 +2231,25 @@ static BOOL PureDigits(NSString *s) {
 /// TT 主页的每个数字位都有 id 常量（TTSCHomeMyProfileIds 的 idFollowersCount 等），
 /// 这些常量会被设成控件 identifier。按 identifier 改数字，比猜文案准得多。
 static NSString *LookByIdentifier(UIView *v, NSString *text) {
-    if (!gFeat[FeatProfileFake] || !v) return nil;
+    if (!v) return nil;
     NSString *ident = nil;
     @try { ident = v.accessibilityIdentifier; } @catch (NSException *e) { return nil; }
     if (!ident.length) return nil;
     NSString *l = [ident lowercaseString];
 
+    // v20：钱包的 T豆 / 红钻余额（我的页顶部 idCoinBalanceText / idDiamondBalanceText）。
+    // 这两个跟「伪装」开关无关，只要钱包里改了数字，主页顶部就必须跟着变。
+    if ([l containsString:@"coinbalance"]) {
+        return FmtNum(WalletCoins());
+    }
+    if ([l containsString:@"diamondbalance"]) {
+        return FmtNum(WalletDiamond());
+    }
+    // ID：以前被 FeatProfileFake 挡着，功能没开就整段不生效（日志说改成功、界面没变就是这个）。
     if ([l containsString:@"userid"]) {
         return gFakeID.length ? gFakeID : nil;
     }
+    if (!gFeat[FeatProfileFake]) return nil;
     if (!PureDigits(text)) return nil;   // 只在原文本是纯数字时替换，避免吃掉“粉丝”这类后缀
 
     NSInteger v2 = -1;
@@ -2736,6 +2809,9 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 
 // ===== v18 本地模块：给面板页用的前向声明（真实现在文件末尾）=====
 // 面板类在文件前半部分，看不到末尾那些 static 变量，只能通过函数访问。
+// v20：头像旁官方标识开关（真实定义在文件末尾的主页模块，这里先声明，同一变量）
+static BOOL gAvatarBadgeOn;
+
 static NSString *FmtNum(NSInteger v);
 static NSString *FmtShort(NSInteger v);
 
@@ -2747,6 +2823,9 @@ static void      WalletTopUp(void);
 static void      WalletClearAll(void);
 
 static NSString *WalletGiftName(void);
+static NSString *WalletGiftNameOf(int idx);
+static NSInteger WalletGiftPriceOf(int idx);
+static UIImage  *WalletGiftIcon(NSInteger idx);
 static NSInteger WalletGiftPrice(void);
 static NSInteger WalletRankPrice(NSInteger lv);
 static int       WalletGiftCount(void);
@@ -2835,7 +2914,7 @@ static void HidePanel(void);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
-    UILabel *title = RowLabel(@"TT 增强 v19", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    UILabel *title = RowLabel(@"TT 增强 v20", 17, UIFontWeightSemibold, [UIColor labelColor]);
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:title];
 
@@ -3430,6 +3509,7 @@ static void HidePanel(void);
     NSInteger mi = gLookMember;
     if (mi < 0 || mi > 3) mi = 0;
     [self setPick:2000 value:mem[(NSUInteger)mi]];
+    [self setPick:2007 value:[NSString stringWithFormat:@"%ld 级", (long)LookMemberLv()]];
     [self setPick:2001 value:(gLookNoble > 0 ? LookNobleTitle(gLookNoble) : @"关闭")];
     [self setPick:2002 value:[NSString stringWithFormat:@"%ld", (long)gLookNobleValue]];
     [self setPick:2003 value:[NSString stringWithFormat:@"%ld 天", (long)gLookNobleDays]];
@@ -3439,6 +3519,12 @@ static void HidePanel(void);
 }
 
 - (void)onLookSwitch:(UISwitch *)sw {
+    if (sw.tag == 3002) {
+        LookSetInt(@"ttvc_look_avbadge", sw.on ? 1 : 0);
+        gAvatarBadgeOn = sw.on;
+        TLog(ChLook, @"头像旁标识 %@", sw.on ? @"开" : @"关");
+        return;
+    }
     LookSetInt(sw.tag == 3000 ? @"ttvc_look_chip" : @"ttvc_look_card", sw.on ? 1 : 0);
     LookLoad();
     ApplyLookVisible();
@@ -3459,6 +3545,21 @@ static void HidePanel(void);
             LookLoad();
             ApplyLookVisible();
             TLog(ChLook, @"会员类型 → %@", t);
+            [ws refreshLookRows];
+        }];
+        return;
+    }
+    if (tag == 2007) {
+        NSMutableArray *opts = [NSMutableArray array];
+        for (NSInteger i = 1; i <= 8; i++) [opts addObject:[NSString stringWithFormat:@"%ld 级", (long)i]];
+        [self sheetWithTitle:@"会员标识等级"
+                         sub:@"对应包内 ic_profile_superplayer_lv1-8 官方图标"
+                     text:nil numeric:NO choices:opts selected:(LookMemberLv() - 1)
+                      onSave:^(NSString *t, NSInteger idx) {
+            LookSetInt(@"ttvc_look_member_level", idx + 1);
+            LookLoad();
+            ApplyLookVisible();
+            TLog(ChLook, @"会员等级 → %ld 级", (long)(idx + 1));
             [ws refreshLookRows];
         }];
         return;
@@ -3542,8 +3643,9 @@ static void HidePanel(void);
 
     UIView *memCard = Card(@"会员标识（主页生效）", @[
         [self pickRow:2000 title:@"会员类型" sub:@"关闭 / 超级玩家 / SVIP / 年费 SVIP"],
-        SwitchRow(@"徽章浮层（兜底）", @"主页没渲染会员图标时，用 TT 原图在左上角补一个",
-                  gLookChip, 3000, self, @selector(onLookSwitch:)),
+        [self pickRow:2007 title:@"会员等级" sub:@"1-8 级，对应包内 ic_profile_superplayer_lv1-8"],
+        SwitchRow(@"头像旁显示标识", @"我的页头像右下角用官方图显示会员 / 贵族标识",
+                  gAvatarBadgeOn, 3002, self, @selector(onLookSwitch:)),
     ]);
 
     UIView *nobleCard = Card(@"贵族特权（主页生效）", @[
@@ -3551,8 +3653,6 @@ static void HidePanel(void);
         [self pickRow:2002 title:@"当前贵族值" sub:@"贵族界面底部数字"],
         [self pickRow:2003 title:@"剩余天数" sub:@"贵族界面剩余时间"],
         [self pickRow:2004 title:@"底部文案" sub:@"「暂未成为贵族」会替换成这句"],
-        SwitchRow(@"贵族卡浮层（兜底）", @"主页没渲染贵族卡时，左上角补一张",
-                  gLookCard, 3001, self, @selector(onLookSwitch:)),
     ]);
 
     UIView *mysCard = Card(@"神秘人特权（本地）", @[
@@ -3560,7 +3660,7 @@ static void HidePanel(void);
         [self pickRow:2006 title:@"神秘人等级" sub:@"身份卡上的等级数字"],
     ]);
 
-    UILabel *note = RowLabel(@"图标全部用 TT 安装包自带的那套（超级玩家 lv8 / SVIP lv8 / noble_1~9 / 神秘人勋章），并把 TT 的“未开通”图标换成“已开通”，所以主页、个人卡、房间公屏上显示的是原生图标，不是自己画的。别人看不到，权益也不会真的生效。",
+    UILabel *note = RowLabel(@"图标全部是 TT 安装包里的真图：会员标识 ic_profile_superplayer_lv1-8、姓名条 img_room_vip_lv1-8、贵族 noble_1-9 / big_noble_1-9、神秘人 ic_mysterymen_medal。自绘的徽章浮层和贵族卡浮层已经整块删掉，不会再出现。注：ic_profile_svip_lv* 是 TT 的下载资源（包内没有这张图），所以 SVIP / 年费 SVIP 用同等级的超级玩家真图顶上，不会空白、也不会拿普通 VIP 图冒充。",
                              11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     note.numberOfLines = 0;
     UIView *noteCard = Card(@"说明", @[note]);
@@ -3924,15 +4024,18 @@ static void HidePanel(void);
         ButtonRow(@"清零本地余额", self, @selector(onWalletClear)),
     ])];
 
-    [stack addArrangedSubview:Card(@"本地送礼", @[
-        RowLabel([NSString stringWithFormat:@"已选：%@   单价 %@ T豆   ×%ld",
-                  WalletGiftName(), FmtNum(WalletGiftPrice()), (long)gWalletGiftCount],
-                 13, UIFontWeightMedium, [UIColor labelColor]),
-        [self walletHint:@"房间右下角打开 HUD 后再送，特效会叠在房间画面上。整段动画在本机渲染，不发送给任何人。"],
-        ButtonRow(@"选择礼物…", self, @selector(onWalletPickGift)),
-        ButtonRow(@"修改连击数量…", self, @selector(onWalletEditCount)),
-        ButtonRow(@"送出（扣伪T豆 + 播本地特效）", self, @selector(onWalletSend)),
-    ])];
+    // v20：8 个礼物全部平铺出来，点哪个送哪个，一次一个，不再先「选择礼物」再「送出」。
+    NSMutableArray *giftRows = [NSMutableArray array];
+    [giftRows addObject:RowLabel([NSString stringWithFormat:@"连击 ×%ld    送出后扣伪T豆",
+                                  (long)gWalletGiftCount],
+                                 13, UIFontWeightMedium, [UIColor labelColor])];
+    [giftRows addObject:[self walletHint:@"下面每个礼物都能直接点，点一下送一个（按上面的连击数）。特效叠在当前画面上，纯本机渲染，不发网络、不扣真钱。"]];
+    int gcount = WalletGiftCount();
+    for (int gi = 0; gi < gcount; gi++) {
+        [giftRows addObject:[self giftRow:gi]];
+    }
+    [giftRows addObject:ButtonRow(@"修改连击数量…", self, @selector(onWalletEditCount))];
+    [stack addArrangedSubview:Card(@"本地送礼 · 点哪个送哪个", giftRows)];
 
     [stack addArrangedSubview:Card(@"贵族特权 · 伪T豆购买", @[
         RowLabel(WalletRankLine(), 13, UIFontWeightMedium, [UIColor labelColor]),
@@ -3968,6 +4071,45 @@ static void HidePanel(void);
   } @catch (NSException *e) {
       TLog(ChCrash, @"钱包页刷新异常：%@", e.reason);
   }
+}
+
+// 一行一个礼物：左边 TT 包内礼物图，右边「名字 + 单价」，点一下直接送
+- (UIView *)giftRow:(NSInteger)idx {
+    UIView *row = [UIView new];
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.tag = 9400 + idx;
+    [b setTitle:WalletGiftTitle((int)idx) forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
+    [b setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    UIImage *ic = WalletGiftIcon(idx);
+    if (ic) {
+        [b setImage:ic forState:UIControlStateNormal];
+        b.imageEdgeInsets = UIEdgeInsetsMake(0, 0, 0, 10);
+    }
+    [b addTarget:self action:@selector(onGiftRowTap:) forControlEvents:UIControlEventTouchUpInside];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:b];
+    [NSLayoutConstraint activateConstraints:@[
+        [b.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [b.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [b.topAnchor constraintEqualToAnchor:row.topAnchor],
+        [b.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
+        [row.heightAnchor constraintEqualToConstant:48],
+    ]];
+    return row;
+}
+
+- (void)onGiftRowTap:(UIButton *)b {
+    NSInteger idx = b.tag - 9400;
+    if (idx < 0 || idx >= WalletGiftCount()) return;
+    if (WalletSendGift((int)idx, gWalletGiftCount)) {
+        [self refreshWalletRows];
+    } else {
+        TLog(ChStat, @"伪T豆不够：%@ ×%ld 需要 %@，当前 %@",
+             WalletGiftNameOf((int)idx), (long)gWalletGiftCount,
+             FmtNum(WalletGiftPriceOf((int)idx) * gWalletGiftCount), FmtNum(WalletCoins()));
+    }
 }
 
 - (void)onWalletEditCoin {
@@ -5457,11 +5599,23 @@ static NSInteger WalletRankPrice(NSInteger lv) {
 
 static int WalletGiftCount(void) { return kGiftCount; }
 
+static UIImage *WalletGiftIcon(NSInteger idx) { return GiftIcon((int)idx); }
+
+static NSString *WalletGiftNameOf(int idx) {
+    if (idx < 0 || idx >= kGiftCount) return @"?";
+    return [NSString stringWithUTF8String:kGifts[idx].name];
+}
+
+static NSInteger WalletGiftPriceOf(int idx) {
+    if (idx < 0 || idx >= kGiftCount) return 0;
+    return kGifts[idx].price;
+}
+
 static NSString *WalletGiftTitle(int idx) {
     if (idx < 0 || idx >= kGiftCount) return @"";
     NSString *nm = [NSString stringWithUTF8String:kGifts[idx].name];
     NSString *ds = [NSString stringWithUTF8String:kGifts[idx].desc];
-    return [NSString stringWithFormat:@"%@   %@ T豆   %@", nm, FmtNum(kGifts[idx].price), ds];
+    return [NSString stringWithFormat:@"%@    %@ T豆", nm, FmtNum(kGifts[idx].price)];
 }
 
 static void WalletClearCache(void) {
@@ -5489,6 +5643,232 @@ static void WalletMysteryOff(void) {
 #pragma mark - 入口
 
 static const NSInteger kBuildNo = 18;
+
+
+#pragma mark - v20 主页数字直写 / 侧边栏入口
+
+// TT 的「我的」页面是 SwiftUI 画的，数字位都会带 accessibilityIdentifier
+// （常量来自 TTSCHomeMyProfileIds：idCoinBalanceText / idDiamondBalanceText / idUserId …）。
+// 这里每 0.4 秒扫一次视图树，按 identifier 把文本直接写进去：
+//   * 钱包的 T豆 / 红钻 —— 改完立刻在我的页顶部看到
+//   * 自定义 ID        —— 不管伪装总开关开没开，只要填了 ID 就显示
+// 侧边栏「TT 插件」入口也用同一次扫描定位「TT活动」那一行，放在它正下方。
+
+@interface TTVTapTarget : NSObject
+@property (nonatomic, copy) void (^onTap)(void);
+- (void)tap:(id)sender;
+@end
+
+@implementation TTVTapTarget
+- (void)tap:(id)sender { if (self.onTap) self.onTap(); }
+@end
+
+static NSString *TTIdConst(NSString *cls, NSString *selName) {
+    Class c = NSClassFromString(cls);
+    if (!c) return nil;
+    SEL sel = NSSelectorFromString(selName);
+    if (![c respondsToSelector:sel]) return nil;
+    id v = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    @try { v = [c performSelector:sel]; } @catch (NSException *e) { v = nil; }
+#pragma clang diagnostic pop
+    return [v isKindOfClass:[NSString class]] ? v : nil;
+}
+
+static void TTVForceText(UIView *v, NSString *t) {
+    if (!v || !t.length) return;
+    @try {
+        if (![v respondsToSelector:@selector(setText:)]) return;
+        id cur = nil;
+        if ([v respondsToSelector:@selector(text)]) {
+            IMP g = method_getImplementation(class_getInstanceMethod(object_getClass(v),
+                                                                     @selector(text)));
+            if (g) cur = ((id (*)(id, SEL))g)(v, @selector(text));
+        }
+        if ([cur isKindOfClass:[NSString class]] && [cur isEqualToString:t]) return;
+        IMP setter = method_getImplementation(class_getInstanceMethod(object_getClass(v),
+                                                                     @selector(setText:)));
+        if (setter) ((void (*)(id, SEL, id))setter)(v, @selector(setText:), t);
+    } @catch (NSException *e) {}
+}
+
+static UIButton *gSideBtn;
+static __weak UIView *gSideAnchor;
+static NSString *gSideIdent;
+static NSString *gSideLabelIdent;
+static BOOL gSideFound;
+static NSUInteger gProfileHits;
+
+static void TTVScanProfile(UIView *v, int *budget) {
+    if (!v || *budget <= 0) return;
+    (*budget)--;
+    NSString *ident = nil;
+    @try { ident = v.accessibilityIdentifier; } @catch (NSException *e) { ident = nil; }
+    if (ident.length) {
+        NSString *l = [ident lowercaseString];
+        if ([l containsString:@"coinbalance"])    TTVForceText(v, FmtNum(WalletCoins()));
+        if ([l containsString:@"diamondbalance"]) TTVForceText(v, FmtNum(WalletDiamond()));
+        if (gFakeID.length && [l containsString:@"userid"]) TTVForceText(v, gFakeID);
+        if (gAvatarIdent && [ident isEqualToString:gAvatarIdent]) {
+            gAvatarFoundView = v;
+        }
+        if (gSideIdent && [ident isEqualToString:gSideIdent]) {
+            gSideAnchor = v;
+            gSideFound = YES;
+        } else if (!gSideFound && gSideLabelIdent && [ident isEqualToString:gSideLabelIdent]) {
+            gSideAnchor = v;
+            gSideFound = YES;
+        }
+    }
+    NSArray *subs = v.subviews;
+    for (NSUInteger i = 0; i < subs.count; i++) TTVScanProfile(subs[i], budget);
+}
+
+// 头像旁的会员 / 贵族标识：用 TT 包内的官方图（不是自绘），位置比着头像右下角贴。
+// 默认关闭，外观页有开关；开着且 TT 自己没画的时候才补，重复也会被 ticker 收敛成一份。
+static BOOL gAvatarBadgeOn;
+static NSString *gAvatarIdent;
+static UIView *gAvatarFoundView;
+static UIImageView *gAvMemberView;
+static UIImageView *gAvNobleView;
+
+static void TTVUpdateAvatarBadge(UIView *avatar) {
+    if (!avatar || !avatar.superview) {
+        gAvMemberView.hidden = YES;
+        gAvNobleView.hidden = YES;
+        return;
+    }
+    UIImage *mi = LookMemberImage();
+    UIImage *ni = LookNobleImage();
+
+    if (!gAvMemberView) {
+        gAvMemberView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        gAvMemberView.contentMode = UIViewContentModeScaleAspectFit;
+    }
+    if (!gAvNobleView) {
+        gAvNobleView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        gAvNobleView.contentMode = UIViewContentModeScaleAspectFit;
+    }
+
+    UIView *host = avatar.superview;
+    CGRect ar = avatar.frame;
+    CGFloat x = CGRectGetMaxX(ar) - 4;
+    CGFloat y = CGRectGetMaxY(ar) - 20;
+    CGFloat h = 17;
+
+    gAvNobleView.image = ni;
+    gAvNobleView.hidden = (ni == nil);
+    if (ni) {
+        CGFloat w = h * (ni.size.width > 0 ? ni.size.width / ni.size.height : 3.0);
+        w = MIN(MAX(w, 20), 68);
+        gAvNobleView.frame = CGRectMake(x - w, y, w, h);
+        x -= (w + 3);
+        if (gAvNobleView.superview != host) {
+            [gAvNobleView removeFromSuperview];
+            [host addSubview:gAvNobleView];
+        }
+        [host bringSubviewToFront:gAvNobleView];
+    }
+    gAvMemberView.image = mi;
+    gAvMemberView.hidden = (mi == nil);
+    if (mi) {
+        CGFloat w = h * (mi.size.width > 0 ? mi.size.width / mi.size.height : 2.4);
+        w = MIN(MAX(w, 26), 74);
+        gAvMemberView.frame = CGRectMake(x - w, y, w, h);
+        if (gAvMemberView.superview != host) {
+            [gAvMemberView removeFromSuperview];
+            [host addSubview:gAvMemberView];
+        }
+        [host bringSubviewToFront:gAvMemberView];
+    }
+}
+
+static void TTVInstallSideEntry(void) {
+    gAvatarIdent    = TTIdConst(@"TTSCHomeMyProfileIds", @"idAvatar");
+    gAvatarBadgeOn  = [[NSUserDefaults standardUserDefaults] boolForKey:@"ttvc_look_avbadge"];
+    gSideIdent      = TTIdConst(@"TTSCHomeMySidebarIds", @"idActivityCenterEntry");
+    gSideLabelIdent = TTIdConst(@"TTSCHomeMySidebarIds", @"idActivityCenterLabel");
+    if (!gSideIdent && !gSideLabelIdent) {
+        TLog(ChCore, @"侧边栏 ID 常量没取到，TT插件入口只能用长按");
+        return;
+    }
+    TLog(ChCore, @"侧边栏锚点：%@ / %@", gSideIdent ?: @"-", gSideLabelIdent ?: @"-");
+
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+    b.layer.cornerRadius = 10;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
+    b.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+    b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.20].CGColor;
+    [b setTitle:@"   TT 插件" forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
+    b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    b.contentEdgeInsets = UIEdgeInsetsMake(0, 46, 0, 12);
+    if (@available(iOS 13.0, *)) {
+        UIImage *ic = [UIImage systemImageNamed:@"wrench.and.screwdriver.fill"];
+        [b setImage:ic forState:UIControlStateNormal];
+        b.tintColor = [UIColor whiteColor];
+        b.imageEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 0);
+    }
+    b.hidden = YES;
+
+    TTVTapTarget *tg = [TTVTapTarget new];
+    tg.onTap = ^{ ShowPanel(); };
+    [b addTarget:tg action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+    objc_setAssociatedObject(b, "ttv_tap_target", tg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    gSideBtn = b;
+}
+
+static void TTVTickBody(void) {
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    UIWindow *w = KeyWin();
+    if (!w) return;
+
+    gSideFound = NO;
+    int budget = 3500;
+    TTVScanProfile(w, &budget);
+
+    if (gAvatarBadgeOn) TTVUpdateAvatarBadge(gAvatarFoundView);
+    else { gAvMemberView.hidden = YES; gAvNobleView.hidden = YES; }
+
+    if (!gSideBtn) return;
+    UIView *a = gSideAnchor;
+    if (!gSideFound || !a || a.window != w) {
+        gSideBtn.hidden = YES;
+        return;
+    }
+    CGRect r = [a convertRect:a.bounds toView:w];
+    if (r.size.height < 8 || r.size.width < 40) { gSideBtn.hidden = YES; return; }
+    if (gSideBtn.superview != w) {
+        [gSideBtn removeFromSuperview];
+        [w addSubview:gSideBtn];
+    }
+    [w bringSubviewToFront:gSideBtn];
+    gSideBtn.frame = CGRectMake(r.origin.x, CGRectGetMaxY(r) + 2, r.size.width, r.size.height);
+    gSideBtn.hidden = NO;
+}
+
+static void TTVScheduleTick(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try { TTVTickBody(); } @catch (NSException *e) {
+            if (gProfileHits < 5) { gProfileHits++; TLog(ChCrash, @"主页刷新异常：%@", e.reason); }
+        }
+        TTVScheduleTick();
+    });
+}
+
+static void InstallProfileTicker(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    gProfileHits = 0;
+    TTVInstallSideEntry();
+    TTVScheduleTick();
+    TLog(ChCore, @"主页刷新已启动（T豆 / 红钻 / ID / 侧边栏入口）");
+}
 
 __attribute__((constructor)) static void TTVInit(void) {
     @autoreleasepool {
@@ -5534,6 +5914,8 @@ __attribute__((constructor)) static void TTVInit(void) {
         @catch (NSException *e) { TLog(ChCore, @"长按接管异常 %@", e.reason); }
         @try { InstallGuestCacheHook(); }
         @catch (NSException *e) { TLog(ChStat, @"观众缓存异常 %@", e.reason); }
+        @try { InstallProfileTicker(); }
+        @catch (NSException *e) { TLog(ChCore, @"主页刷新启动异常 %@", e.reason); }
 
         BOOL suspect = CrashGuard();
         if (suspect) {
