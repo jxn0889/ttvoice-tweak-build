@@ -5842,17 +5842,21 @@ static void TTVRefreshFeedAnchors(void) {
 
 // 公屏的一行：小头像 + 昵称 + " 进入房间"，没有底色，带一点阴影压在画面上的观感
 - (UIView *)makeRow:(NSString *)nick uid:(uint64_t)uid icon:(NSString *)iconURL {
-    CGFloat h = 20;
+    CGFloat h = 21;
     UIFont *f = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
     NSString *tail = @" 进入房间";
     CGSize ns = [nick sizeWithAttributes:@{NSFontAttributeName: f}];
     CGSize ts = [tail sizeWithAttributes:@{NSFontAttributeName: f}];
-    CGFloat w = 16 + 4 + MIN(ns.width, 110) + ts.width + 6;
+    CGFloat padL = 5, padR = 8;
+    CGFloat w = padL + 16 + 4 + MIN(ns.width, 110) + ts.width + padR;
+    w = MIN(w, gFeedScreenRect.size.width);
 
     UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, h)];
-    row.backgroundColor = [UIColor clearColor];
+    row.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
+    row.layer.cornerRadius = 10;
+    row.layer.cornerCurve = kCACornerCurveContinuous;
 
-    UIImageView *av = [[UIImageView alloc] initWithFrame:CGRectMake(0, 2, 16, 16)];
+    UIImageView *av = [[UIImageView alloc] initWithFrame:CGRectMake(padL, 2.5, 16, 16)];
     av.layer.cornerRadius = 8;
     av.clipsToBounds = YES;
     av.contentMode = UIViewContentModeScaleAspectFill;
@@ -5880,7 +5884,7 @@ static void TTVRefreshFeedAnchors(void) {
                               [UIColor colorWithWhite:1.0 alpha:0.88],
                           NSFontAttributeName: f }]];
 
-    UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(20, 0, w - 20, h)];
+    UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(padL + 20, 0, w - padL - 20 - 4, h)];
     lab.attributedText = as;
     lab.lineBreakMode = NSLineBreakByTruncatingTail;
     lab.layer.shadowColor = [UIColor blackColor].CGColor;
