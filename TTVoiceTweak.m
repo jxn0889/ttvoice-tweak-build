@@ -2968,6 +2968,12 @@ static void      WalletResetNobleDays(NSInteger d);
 static NSString *WalletGuestStat(void);
 static BOOL      WalletStartGuests(NSInteger n);
 static void      WalletStopGuests(void);
+@interface TTRoomFeed : UIView
++ (instancetype)shared;
+- (void)pushGuest:(NSDictionary *)d;
+- (void)clearAll;
+@end
+
 static BOOL      IsInVoiceRoom(void);   // v22：进房页与 GuestStart 都要用，先声明
 static NSString *GuestLastError(void);
 
@@ -5529,12 +5535,6 @@ static void TTVLoadAvatar(NSString *url, UIImageView *iv) {
     }];
     [t resume];
 }
-
-@interface TTRoomFeed : UIView
-+ (instancetype)shared;
-- (void)pushGuest:(NSDictionary *)d;
-- (void)clearAll;
-@end
 
 @implementation TTRoomFeed {
     NSMutableArray<UIView *> *_bars;
