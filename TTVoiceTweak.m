@@ -1,5 +1,5 @@
 //
-//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v14
+//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v15
 //
 //  v13 相对 v12 的变化：
 //    1. 功能从 3 个扩到 11 个，全部表驱动（kFeat[] 一张表决定面板、开关、日志通道）。
@@ -48,6 +48,11 @@ typedef NS_ENUM(NSInteger, TTLogCh) {
     ChTheme,      // 主题
     ChSpoof,      // 版本伪装
     ChCrash,      // 崩溃
+    ChPost,       // 帖子数字
+    ChProfile,    // 主页 / 等级
+    ChStat,       // 礼物统计
+    ChWelcome,    // 自动欢迎语
+    ChEnterTip,   // 进场提示
     ChCount
 };
 
@@ -68,6 +73,11 @@ static NSString *ChName(TTLogCh c) {
         case ChTheme:  return @"主题";
         case ChSpoof:  return @"版本伪装";
         case ChCrash:  return @"崩溃";
+        case ChPost:   return @"帖子";
+        case ChProfile: return @"主页";
+        case ChStat:   return @"礼物统计";
+        case ChWelcome: return @"欢迎语";
+        case ChEnterTip: return @"进场提示";
         default:       return @"其他";
     }
 }
@@ -100,6 +110,11 @@ static NSString *TS(void) {
     return [NSString stringWithFormat:@"[%7.3f]", CFAbsoluteTimeGetCurrent() - gT0];
 }
 
+static void TLogLockInit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gLock = [NSObject new]; });
+}
+
 static void TLog(TTLogCh ch, NSString *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -108,7 +123,7 @@ static void TLog(TTLogCh ch, NSString *fmt, ...) {
     if (!body) return;
     NSString *line = [NSString stringWithFormat:@"%@ %@", TS(), body];
 
-    if (!gLock) gLock = [NSObject new];
+    TLogLockInit();
     @synchronized (gLock) {
         if (!gLogs[ch]) gLogs[ch] = [NSMutableArray array];
         [gLogs[ch] addObject:line];
@@ -120,7 +135,7 @@ static void TLog(TTLogCh ch, NSString *fmt, ...) {
 }
 
 static NSArray *ChLogs(TTLogCh ch) {
-    if (!gLock) gLock = [NSObject new];
+    TLogLockInit();
     @synchronized (gLock) {
         return gLogs[ch] ? [gLogs[ch] copy] : @[];
     }
@@ -142,6 +157,11 @@ typedef NS_ENUM(NSInteger, TTFeat) {
     FeatDark,
     FeatLight,
     FeatSpoof,
+    FeatEnterHide,
+    FeatWelcome,
+    FeatGiftStat,
+    FeatPostFake,
+    FeatProfileFake,
     FeatCount
 };
 
@@ -168,6 +188,11 @@ static const FeatMeta kFeat[FeatCount] = {
     [FeatDark]   = {"ttvc_f_dark",      "强制深色",   "所有窗口切 Dark 外观",              NO,  YES, ChTheme},
     [FeatLight]  = {"ttvc_f_light",     "强制浅色",   "所有窗口切 Light 外观",             NO,  YES, ChTheme},
     [FeatSpoof]  = {"ttvc_f_spoof",     "版本伪装",   "Bundle 版本号改成目标值",           NO,  YES, ChSpoof},
+    [FeatEnterHide] = {"ttvc_f_enter_hide", "隐藏进场提示", "房间公屏不再显示谁进了房间",     NO,  YES, ChEnterTip},
+    [FeatWelcome]   = {"ttvc_f_welcome",    "自动欢迎语",   "有人进房时自动发一句欢迎",        NO,  YES, ChWelcome},
+    [FeatGiftStat]  = {"ttvc_f_gift_stat",  "礼物统计浮窗", "房间内悬浮显示礼物数与贡献榜",    NO,  YES, ChStat},
+    [FeatPostFake]  = {"ttvc_f_post_fake",  "帖子数字伪装", "点赞/分享/评论/浏览改成自定义数", NO,  NO,  ChPost},
+    [FeatProfileFake] = {"ttvc_f_prof_fake", "主页数据伪装", "粉丝/关注/动态/获赞/等级/会员",   NO,  NO,  ChProfile},
 };
 
 static BOOL gFeat[FeatCount];
@@ -588,6 +613,558 @@ static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlo
          canCut ? @"(可拦)" : @"(只记录)");
 }
 
+#pragma mark - 伪装数据
+
+// 所有“数字/文本伪装”都走同一张表：面板上每一行读表渲染，hook 读表取值。
+// 约定：数值 < 0 表示「不伪装，走原值」；文本为空表示「不伪装」。
+
+typedef struct {
+    const char *key;      // NSUserDefaults 键
+    const char *title;    // 面板显示名
+    NSInteger   def;      // 首次运行写入的默认值（-1 = 默认不伪装）
+    BOOL        isText;   // YES 表示文本项
+    TTFeat      feat;     // 属于哪个总开关
+    const char *hint;     // 面板副标题
+} FakeMeta;
+
+static const FakeMeta kFake[] = {
+    {"ttvc_fake_like",    "帖子点赞数",  888,    NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_share",   "帖子分享数",  66,     NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_comment", "帖子评论数",  99,     NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_view",    "帖子浏览数",  5200,   NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_fans",    "粉丝数",      128000, NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_follow",  "关注数",      88,     NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_posts",   "动态数",      66,     NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_likes",   "获赞数",      999999, NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_level",   "成长等级",    66,     NO,  FeatProfileFake, "等级徽章"},
+    {"ttvc_fake_rich",    "财富等级",    88,     NO,  FeatProfileFake, "财富 / 贵族展示位"},
+    {"ttvc_fake_charm",   "魅力等级",    88,     NO,  FeatProfileFake, "魅力展示位"},
+    {"ttvc_fake_vip",     "会员等级",    8,      NO,  FeatProfileFake, "会员 / 贵族标识位"},
+    {"ttvc_fake_nick",    "昵称",        0,      YES, FeatProfileFake, "留空 = 不改"},
+    {"ttvc_fake_sign",    "个性签名",    0,      YES, FeatProfileFake, "留空 = 不改"},
+};
+static const int kFakeCount = (int)(sizeof(kFake) / sizeof(kFake[0]));
+
+static NSString *FakeKey(int i) {
+    if (i < 0 || i >= kFakeCount) return @"";
+    return [NSString stringWithUTF8String:kFake[i].key];
+}
+
+static void FakeInitDefaults(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    for (int i = 0; i < kFakeCount; i++) {
+        NSString *k = FakeKey(i);
+        if ([u objectForKey:k]) continue;
+        if (kFake[i].isText) [u setObject:@"" forKey:k];
+        else                 [u setObject:@(kFake[i].def) forKey:k];
+    }
+    [u synchronize];
+}
+
+static NSInteger FakeInt(NSString *key) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+    if (!v) return -1;
+    if (![v respondsToSelector:@selector(integerValue)]) return -1;
+    return [v integerValue];
+}
+
+static void FakeSetInt(NSString *key, NSInteger v) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setObject:@(v) forKey:key];
+    [u synchronize];
+}
+
+static NSString *FakeStr(NSString *key) {
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
+    if (![v isKindOfClass:[NSString class]]) return nil;
+    NSString *s = [(NSString *)v stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return s.length ? s : nil;
+}
+
+static void FakeSetStr(NSString *key, NSString *v) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setObject:(v ?: @"") forKey:key];
+    [u synchronize];
+}
+
+static void ApplyStatVisible(void);
+
+#pragma mark - 安全取值（对面是 protobuf / Swift 对象，一律包 @try）
+
+static id KVAny(id obj, NSArray<NSString *> *keys) {
+    if (!obj) return nil;
+    for (NSString *k in keys) {
+        @try {
+            id v = [obj valueForKey:k];
+            if (v && ![v isKindOfClass:[NSNull class]]) return v;
+        } @catch (NSException *e) {}
+    }
+    return nil;
+}
+
+static NSString *KVStr(id obj, NSArray<NSString *> *keys) {
+    id v = KVAny(obj, keys);
+    if ([v isKindOfClass:[NSString class]]) return (NSString *)v;
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+    return nil;
+}
+
+static NSInteger KVInt(id obj, NSArray<NSString *> *keys) {
+    id v = KVAny(obj, keys);
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v integerValue];
+    if ([v isKindOfClass:[NSString class]]) return [(NSString *)v integerValue];
+    return 0;
+}
+
+#pragma mark - 只改本类自己实现的方法（绝不误改父类）
+
+static BOOL OwnMethod(Class c, SEL sel, Method *out) {
+    if (!c || !sel) return NO;
+    unsigned int mc = 0;
+    Method *ms = class_copyMethodList(c, &mc);
+    BOOL found = NO;
+    if (ms) {
+        for (unsigned int i = 0; i < mc; i++) {
+            if (method_getName(ms[i]) == sel) { if (out) *out = ms[i]; found = YES; break; }
+        }
+        free(ms);
+    }
+    return found;
+}
+
+// 安装线程专用：同一个 Method 只装一次，重复安装会自递归
+static BOOL MethodTaken(Method m, NSString *tag) {
+    if (!m) return YES;
+    if (!gInstalled) gInstalled = [NSMutableSet set];
+    NSValue *k = [NSValue valueWithPointer:(const void *)m];
+    @synchronized (gInstalled) {
+        if ([gInstalled containsObject:k]) return YES;
+        [gInstalled addObject:k];
+    }
+    if (tag) TLog(ChScan, @"已装 %@", tag);
+    return NO;
+}
+
+/// 数字伪装：把返回值改成表里的数字。key 对应的值 < 0 就走原实现。
+static void InstallFakeU32(Class c, const char *selName, NSString *key, TTFeat feat) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+
+    NSString *cn = [NSString stringWithUTF8String:class_getName(c)] ?: @"?";
+    NSString *sn = [NSString stringWithUTF8String:selName] ?: @"?";
+    if (MethodTaken(m, [NSString stringWithFormat:@"-[%@ %@] → 数字伪装", cn, sn])) return;
+
+    IMP orig = method_getImplementation(m);
+    NSString *k = [key copy];
+    unsigned int (^blk)(id) = ^unsigned int(id self) {
+        if (FeatOn(feat)) {
+            NSInteger v = FakeInt(k);
+            if (v >= 0) return (unsigned int)v;
+        }
+        return ((unsigned int (*)(id, SEL))orig)(self, sel);
+    };
+    method_setImplementation(m, imp_implementationWithBlock(blk));
+    gHookOK++;
+    gFeatHook[feat]++;
+}
+
+/// 文本伪装
+static void InstallFakeStr(Class c, const char *selName, NSString *key, TTFeat feat) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+
+    NSString *cn = [NSString stringWithUTF8String:class_getName(c)] ?: @"?";
+    NSString *sn = [NSString stringWithUTF8String:selName] ?: @"?";
+    if (MethodTaken(m, [NSString stringWithFormat:@"-[%@ %@] → 文本伪装", cn, sn])) return;
+
+    IMP orig = method_getImplementation(m);
+    NSString *k = [key copy];
+    NSString *(^blk)(id) = ^NSString *(id self) {
+        if (FeatOn(feat)) {
+            NSString *v = FakeStr(k);
+            if (v.length) return v;
+        }
+        return ((NSString *(*)(id, SEL))orig)(self, sel);
+    };
+    method_setImplementation(m, imp_implementationWithBlock(blk));
+    gHookOK++;
+    gFeatHook[feat]++;
+}
+
+#pragma mark - 帖子 / 主页 伪装
+
+static void InstallFakeHooks(void) {
+    // 帖子：动态详情、个人主页的帖子列表、圈子话题、图文社交卡
+    Class post = objc_getClass("TTUGCPostInfo");
+    if (post) {
+        InstallFakeU32(post, "attitudeCount", @"ttvc_fake_like",    FeatPostFake);
+        InstallFakeU32(post, "shareCount",    @"ttvc_fake_share",   FeatPostFake);
+        InstallFakeU32(post, "commentCount",  @"ttvc_fake_comment", FeatPostFake);
+        InstallFakeU32(post, "viewCount",     @"ttvc_fake_view",    FeatPostFake);
+    } else {
+        gHookMiss++;
+        TLog(ChPost, @"没有 TTUGCPostInfo，帖子伪装装不上");
+    }
+
+    Class player = objc_getClass("TTUGCPlayerPostInfo");
+    if (player) {
+        InstallFakeU32(player, "attitudeCount", @"ttvc_fake_like",    FeatPostFake);
+        InstallFakeU32(player, "shareCount",    @"ttvc_fake_share",   FeatPostFake);
+        InstallFakeU32(player, "commentCount",  @"ttvc_fake_comment", FeatPostFake);
+    }
+
+    Class topic = objc_getClass("TTCircleTopic");
+    if (topic) {
+        InstallFakeU32(topic, "likeCount",    @"ttvc_fake_like",    FeatPostFake);
+        InstallFakeU32(topic, "commentCount", @"ttvc_fake_comment", FeatPostFake);
+    }
+
+    Class card = objc_getClass("FlashChatPhotoSocialCard");
+    if (card) InstallFakeU32(card, "likeCount", @"ttvc_fake_like", FeatPostFake);
+
+    // 我的主页 / 个人卡：粉丝、关注、动态、获赞、会员等级
+    Class u = objc_getClass("TTUGCUserInfo");
+    if (u) {
+        InstallFakeU32(u, "followerCount",  @"ttvc_fake_fans",   FeatProfileFake);
+        InstallFakeU32(u, "followingCount", @"ttvc_fake_follow", FeatProfileFake);
+        InstallFakeU32(u, "postCount",      @"ttvc_fake_posts",  FeatProfileFake);
+        InstallFakeU32(u, "likeCount",      @"ttvc_fake_likes",  FeatProfileFake);
+        InstallFakeU32(u, "vipLevel",       @"ttvc_fake_vip",    FeatProfileFake);
+        InstallFakeStr(u, "nickName",       @"ttvc_fake_nick",   FeatProfileFake);
+        InstallFakeStr(u, "signature",      @"ttvc_fake_sign",   FeatProfileFake);
+    } else {
+        gHookMiss++;
+        TLog(ChProfile, @"没有 TTUGCUserInfo，主页伪装装不上");
+    }
+
+    // 等级徽章：成长 / 财富 / 魅力
+    Class g = objc_getClass("TTGrowInfo");
+    if (g) {
+        InstallFakeU32(g, "level",      @"ttvc_fake_level", FeatProfileFake);
+        InstallFakeU32(g, "majorLevel", @"ttvc_fake_level", FeatProfileFake);
+        InstallFakeU32(g, "richLevel",  @"ttvc_fake_rich",  FeatProfileFake);
+        InstallFakeU32(g, "charmLevel", @"ttvc_fake_charm", FeatProfileFake);
+    }
+
+    Class g2 = objc_getClass("GrowInfoSync");
+    if (g2) InstallFakeU32(g2, "level", @"ttvc_fake_level", FeatProfileFake);
+
+    TLog(ChProfile, @"数字伪装：帖子 %lu 项 · 主页 %lu 项",
+         (unsigned long)gFeatHook[FeatPostFake], (unsigned long)gFeatHook[FeatProfileFake]);
+}
+
+#pragma mark - 礼物统计 / 麦位贡献浮窗
+
+static UIWindow *gPanelWin;
+static UIView   *gStatView;
+static UILabel  *gStatLabel;
+static NSMutableDictionary<NSString *, NSNumber *> *gGiftByUser;
+static NSUInteger gGiftCount;
+static NSTimeInterval gGiftLast;
+
+static UIWindow *KeyWin(void) {
+    UIWindow *best = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w.isHidden || w.alpha < 0.01) continue;
+        if (w == gPanelWin) continue;
+        if (!best || w.windowLevel >= best.windowLevel) best = w;
+    }
+    return best ?: [UIApplication sharedApplication].keyWindow;
+}
+
+// 用“窗口里的一个子视图”做浮窗，不用独立 UIWindow：
+// 独立窗口一旦被系统改成全屏大小就会把整个房间的点击吞掉，子视图只在自己那块区域拦截。
+@interface TTStatBall : UIView
+@property (nonatomic, strong) UILabel *lab;
+@end
+
+@implementation TTStatBall
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+
+    UILabel *l = [UILabel new];
+    l.numberOfLines = 0;
+    l.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightMedium];
+    l.textColor = [UIColor whiteColor];
+    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.62];
+    l.layer.cornerRadius = 10;
+    l.layer.cornerCurve = kCACornerCurveContinuous;
+    l.clipsToBounds = YES;
+    l.text = @"礼物统计\n等待礼物…";
+    l.frame = self.bounds;
+    l.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self addSubview:l];
+    self.lab = l;
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    [self addGestureRecognizer:pan];
+    return self;
+}
+
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    UIView *sup = self.superview;
+    if (!sup) return;
+    CGPoint t = [g translationInView:sup];
+    CGPoint c = self.center;
+    c.x += t.x;
+    c.y += t.y;
+    CGFloat hw = self.bounds.size.width / 2.0;
+    CGFloat hh = self.bounds.size.height / 2.0;
+    c.x = MAX(hw + 4, MIN(c.x, sup.bounds.size.width - hw - 4));
+    c.y = MAX(hh + 44, MIN(c.y, sup.bounds.size.height - hh - 44));
+    self.center = c;
+    [g setTranslation:CGPointZero inView:sup];
+}
+
+@end
+
+static void UpdateStatLabel(void) {
+    if (!gStatLabel) return;
+    NSMutableString *s = [NSMutableString stringWithFormat:@"礼物 %lu 件\n", (unsigned long)gGiftCount];
+    NSArray *keys = [gGiftByUser keysSortedByValueUsingComparator:^NSComparisonResult(id a, id b) {
+        return [(NSNumber *)b compare:(NSNumber *)a];
+    }];
+    NSUInteger n = keys.count < 3 ? keys.count : 3;
+    for (NSUInteger i = 0; i < n; i++) {
+        NSString *k = keys[i];
+        [s appendFormat:@"%lu.%@ %@\n", (unsigned long)(i + 1), k, gGiftByUser[k]];
+    }
+    if (!keys.count) [s appendString:@"等待礼物…"];
+    gStatLabel.text = s;
+}
+
+static void ShowStatWindow(BOOL on) {
+    if (!on) {
+        if (gStatView) { [gStatView removeFromSuperview]; gStatView = nil; gStatLabel = nil; }
+        return;
+    }
+    UIWindow *w = KeyWin();
+    if (!w) return;
+    if (!gStatView) {
+        CGRect b = [UIScreen mainScreen].bounds;
+        TTStatBall *ball = [[TTStatBall alloc] initWithFrame:
+                            CGRectMake(b.size.width - 174, 120, 162, 84)];
+        gStatView = ball;
+        gStatLabel = ball.lab;
+    }
+    if (gStatView.superview != w) [w addSubview:gStatView];
+    [w bringSubviewToFront:gStatView];
+    UpdateStatLabel();
+}
+
+static void ApplyStatVisible(void) {
+    ShowStatWindow(FeatOn(FeatGiftStat));
+}
+
+static void GiftRecord(id animator) {
+    if (!gGiftByUser) gGiftByUser = [NSMutableDictionary dictionary];
+
+    id item = KVAny(animator, @[@"giftItem", @"giftInfo", @"item"]);
+    id send = KVAny(animator, @[@"sendInfo", @"senderInfo", @"sendUserInfo"]);
+    id params = KVAny(animator, @[@"params"]);
+
+    NSString *who = KVStr(send, @[@"nickName", @"nickname", @"userName",
+                                  @"senderNickName", @"name", @"displayName"]);
+    if (!who.length) who = KVStr(params, @[@"nickName", @"nickname", @"sendName", @"userName"]);
+    if (!who.length) who = KVStr(item, @[@"senderNickName", @"nickName"]);
+    if (!who.length) who = @"房内用户";
+    if (who.length > 8) who = [who substringToIndex:8];
+
+    NSInteger price = KVInt(item, @[@"price", @"giftPrice", @"value", @"charmValue",
+                                    @"money", @"ttbPrice", @"cost"]);
+    if (price <= 0) price = KVInt(params, @[@"price", @"giftPrice", @"value"]);
+    if (price <= 0) price = 1;
+
+    NSInteger num = KVInt(send, @[@"num", @"count", @"giftNum", @"number"]);
+    if (num <= 0) num = KVInt(params, @[@"num", @"count", @"giftNum"]);
+    if (num <= 0) num = 1;
+    if (num > 9999) num = 9999;
+
+    long long add = (long long)price * (long long)num;
+    gGiftCount += (NSUInteger)num;
+
+    NSNumber *old = gGiftByUser[who];
+    gGiftByUser[who] = @([old longLongValue] + add);
+
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - gGiftLast < 0.25) return;
+    gGiftLast = now;
+    dispatch_async(dispatch_get_main_queue(), ^{ UpdateStatLabel(); });
+
+    if (gGiftCount <= 6) {
+        TLog(ChStat, @"礼物：%@ 价值 %lld（累计 %lu 件）", who, add, (unsigned long)gGiftCount);
+    }
+}
+
+static void (*oGiftPlay)(id, SEL);
+static void fakeGiftPlay(id self, SEL _cmd) {
+    if (FeatOn(FeatGiftStat)) {
+        @try { GiftRecord(self); } @catch (NSException *e) {}
+    }
+    if (FeatOn(FeatGift)) {
+        @try { HideAnimView(self); } @catch (NSException *e) {}
+    }
+    if (oGiftPlay) {
+        @try { oGiftPlay(self, _cmd); } @catch (NSException *e) {}
+    }
+}
+
+static void InstallGiftStatHooks(void) {
+    Class ga = objc_getClass("TTGiftAnimator");
+    if (!ga) { gHookMiss++; TLog(ChGift, @"没有 TTGiftAnimator"); return; }
+    SEL ps = sel_registerName("play");
+    Method m = NULL;
+    if (!OwnMethod(ga, ps, &m)) { gHookMiss++; TLog(ChGift, @"TTGiftAnimator 没有 play"); return; }
+    if (MethodTaken(m, @"-[TTGiftAnimator play] → 礼物统计 + 隐藏动画")) return;
+    oGiftPlay = (void *)method_getImplementation(m);
+    method_setImplementation(m, (IMP)fakeGiftPlay);
+    gHookOK++;
+    gFeatHook[FeatGift]++;
+    gFeatHook[FeatGiftStat]++;
+}
+
+#pragma mark - 进场提示 / 自动欢迎语
+
+static void (*oEnterInput)(id, SEL, id, BOOL);
+static void (*oEnterRelay)(id, SEL, id);
+static void (*oEnterImmediate)(id, SEL, id, BOOL);
+static NSTimeInterval gLastWelcome;
+static NSUInteger gWelcomeSent;
+
+static UIViewController *TopVC(void) {
+    UIWindow *w = KeyWin();
+    UIViewController *r = w.rootViewController;
+    while (r.presentedViewController) r = r.presentedViewController;
+    return r;
+}
+
+static UIViewController *FindRoomVC(void) {
+    NSMutableArray *q = [NSMutableArray array];
+    UIViewController *root = TopVC();
+    if (root) [q addObject:root];
+    SEL sp = NSSelectorFromString(@"sendPressed");
+    SEL ip = NSSelectorFromString(@"inputTextView");
+    NSUInteger guard = 0;
+    while (q.count && guard++ < 400) {
+        UIViewController *v = q.firstObject;
+        [q removeObjectAtIndex:0];
+        if ([v respondsToSelector:sp] && [v respondsToSelector:ip]) return v;
+        for (UIViewController *c in v.childViewControllers) [q addObject:c];
+        if (v.presentedViewController) [q addObject:v.presentedViewController];
+    }
+    return nil;
+}
+
+static void SendWelcome(NSString *name) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    NSString *tpl = [u stringForKey:@"ttvc_welcome_text"];
+    if (![tpl isKindOfClass:[NSString class]] || !tpl.length) {
+        tpl = @"欢迎 {name} 进入直播间，玩得开心～";
+    }
+    NSString *text = [tpl stringByReplacingOccurrencesOfString:@"{name}"
+                                                   withString:(name.length ? name : @"新朋友")];
+    if (text.length > 60) text = [text substringToIndex:60];
+
+    UIViewController *vc = FindRoomVC();
+    if (!vc) { TLog(ChWelcome, @"没找到房间控制器，欢迎语发不出去"); return; }
+
+    UITextView *tv = nil;
+    @try {
+        id v = [vc valueForKey:@"inputTextView"];
+        if ([v isKindOfClass:[UITextView class]]) tv = (UITextView *)v;
+    } @catch (NSException *e) {}
+
+    if (!tv) { TLog(ChWelcome, @"房间输入框取不到，欢迎语发不出去"); return; }
+
+    tv.text = text;
+    SEL sp = NSSelectorFromString(@"sendPressed");
+    if (![vc respondsToSelector:sp]) { TLog(ChWelcome, @"sendPressed 不可用"); return; }
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(vc, sp);
+        gWelcomeSent++;
+        TLog(ChWelcome, @"已发送欢迎语 #%lu → %@", (unsigned long)gWelcomeSent, text);
+    } @catch (NSException *e) {
+        TLog(ChWelcome, @"发送异常 %@", e.reason);
+    }
+}
+
+static void WelcomeMaybe(id msg) {
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (now - gLastWelcome < 6.0) return;
+    if (gWelcomeSent >= 30) return;
+    NSString *name = KVStr(msg, @[@"nickName", @"nickname", @"userName",
+                                  @"senderNickName", @"name", @"displayName"]);
+    if (!name.length) {
+        id info = KVAny(msg, @[@"userInfo", @"sender", @"sendUserInfo", @"user"]);
+        name = KVStr(info, @[@"nickName", @"nickname", @"name", @"displayName"]);
+    }
+    gLastWelcome = now;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ @try { SendWelcome(name); } @catch (NSException *e) {} });
+}
+
+static void fakeEnterInput(id self, SEL _cmd, id msg, BOOL show) {
+    if (FeatOn(FeatWelcome)) @try { WelcomeMaybe(msg); } @catch (NSException *e) {}
+    if (FeatOn(FeatEnterHide)) {
+        if (oEnterInput) { @try { oEnterInput(self, _cmd, msg, NO); } @catch (NSException *e) {} }
+        TLog(ChEnterTip, @"已隐藏进场提示（%s）", "input");
+        return;
+    }
+    if (oEnterInput) { @try { oEnterInput(self, _cmd, msg, show); } @catch (NSException *e) {} }
+}
+
+static void fakeEnterRelay(id self, SEL _cmd, id msg) {
+    if (FeatOn(FeatWelcome)) @try { WelcomeMaybe(msg); } @catch (NSException *e) {}
+    if (FeatOn(FeatEnterHide)) {
+        TLog(ChEnterTip, @"已拦下进场消息（relay）");
+        return;
+    }
+    if (oEnterRelay) { @try { oEnterRelay(self, _cmd, msg); } @catch (NSException *e) {} }
+}
+
+static void fakeEnterImmediate(id self, SEL _cmd, id msg, BOOL community) {
+    if (FeatOn(FeatEnterHide)) return;
+    if (oEnterImmediate) { @try { oEnterImmediate(self, _cmd, msg, community); } @catch (NSException *e) {} }
+}
+
+static void InstallEnterHooks(void) {
+    Class c = objc_getClass("EnterRoomMsgRelayControl");
+    if (!c) { gHookMiss += 3; TLog(ChEnterTip, @"没有 EnterRoomMsgRelayControl"); return; }
+
+    SEL s1 = sel_registerName("inputEnterRoomMsgRelayMessage:isShowOnMicButton:");
+    Method m1 = NULL;
+    if (OwnMethod(c, s1, &m1) && !MethodTaken(m1, @"-[EnterRoomMsgRelayControl inputEnterRoomMsgRelayMessage:] → 进场/欢迎")) {
+        oEnterInput = (void *)method_getImplementation(m1);
+        method_setImplementation(m1, (IMP)fakeEnterInput);
+        gHookOK++; gFeatHook[FeatEnterHide]++; gFeatHook[FeatWelcome]++;
+    }
+
+    SEL s2 = sel_registerName("onChannelMsgEnterRoomRelay:");
+    Method m2 = NULL;
+    if (OwnMethod(c, s2, &m2) && !MethodTaken(m2, @"-[EnterRoomMsgRelayControl onChannelMsgEnterRoomRelay:] → 进场隐藏")) {
+        oEnterRelay = (void *)method_getImplementation(m2);
+        method_setImplementation(m2, (IMP)fakeEnterRelay);
+        gHookOK++; gFeatHook[FeatEnterHide]++;
+    }
+
+    SEL s3 = sel_registerName("_relayMessageImmediately:isCommunityRoom:");
+    Method m3 = NULL;
+    if (OwnMethod(c, s3, &m3) && !MethodTaken(m3, @"-[EnterRoomMsgRelayControl _relayMessageImmediately:] → 进场隐藏")) {
+        oEnterImmediate = (void *)method_getImplementation(m3);
+        method_setImplementation(m3, (IMP)fakeEnterImmediate);
+        gHookOK++; gFeatHook[FeatEnterHide]++;
+    }
+}
+
 #pragma mark - 广告 SDK
 
 static BOOL AdClassPrefix(const char *cn) {
@@ -676,7 +1253,7 @@ static void InstallMsgHooks(void) {
 static void InstallGiftHooks(void) {
     Class ga = objc_getClass("TTGiftAnimator");
     if (!ga) { gHookMiss += 4; return; }
-    static const char *sels[] = {"play", "playForMp4", "playForLottie", "playForDefault"};
+    static const char *sels[] = {"playForMp4", "playForLottie", "playForDefault"};
     for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
         HookMethod(ga, sel_registerName(sels[i]), NO, FeatGift, NO, "gift-anim");
     }
@@ -691,6 +1268,11 @@ static void InstallBadgeHooks(void) {
     HookMethod(node, sel_registerName("setBadgeNumber:"), NO, FeatBadge, YES, "badge-node");
     HookMethod(node, sel_registerName("setTotalNumber:"), NO, FeatBadge, YES, "badge-node");
     HookMethod(node, sel_registerName("refreshTotalNumber"), NO, FeatBadge, YES, "badge-node");
+
+    // 第三层：底部 Tab 角标 + 应用图标角标
+    HookMethod([UITabBarItem class], @selector(setBadgeValue:), NO, FeatBadge, YES, "tabbar-badge");
+    HookMethod([UIApplication class], @selector(setApplicationIconBadgeNumber:),
+               NO, FeatBadge, YES, "appicon-badge");
 }
 
 static void InstallRoomAdHooks(void) {
@@ -701,6 +1283,7 @@ static void InstallRoomAdHooks(void) {
 #pragma mark - 关键词屏蔽
 
 static NSArray<NSString *> *gKeywords;
+static NSUInteger gKeywordsCount;
 static void (*gOrigLabelSetText)(id, SEL, NSString *);
 
 static void LoadKeywords(void) {
@@ -713,6 +1296,7 @@ static void LoadKeywords(void) {
         if (s.length >= 1 && s.length <= 40) [m addObject:s];
     }
     gKeywords = [m copy];
+    gKeywordsCount = gKeywords.count;
 }
 
 static void SaveKeywords(NSArray<NSString *> *list) {
@@ -721,15 +1305,37 @@ static void SaveKeywords(NSArray<NSString *> *list) {
     LoadKeywords();
 }
 
+static NSUInteger gKeywordHits;
+
 static void TTVSetText(id self, SEL _cmd, NSString *text) {
-    if (gFeat[FeatKeyword] && text.length > 0 && text.length <= 300 && gKeywords.count) {
-        for (NSString *kw in gKeywords) {
-            if ([text containsString:kw]) {
-                TLog(ChKeyword, @"屏蔽：%@", text.length > 60 ? [text substringToIndex:60] : text);
-                if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, @"");
-                return;
-            }
+    // 热路径：私聊/公屏每次刷新都会走这里，必须最先做最便宜的判断，
+    // 命中才写日志且限量，否则房间会被刷日志拖到卡死。
+    if (!gFeat[FeatKeyword] || gKeywordsCount == 0 || text.length == 0 || text.length > 300) {
+        if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
+        return;
+    }
+    // 自己面板里的文字不参与屏蔽（否则状态行会被自己吃掉）
+    @try {
+        UIView *lv = (UIView *)self;
+        UIWindow *w = lv ? lv.window : nil;
+        if (w && (w == gPanelWin || (gStatView && [lv isDescendantOfView:gStatView]))) {
+            if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
+            return;
         }
+    } @catch (NSException *e) {}
+
+    for (NSString *kw in gKeywords) {
+        if (!kw.length) continue;
+        BOOL hit = NO;
+        @try { hit = [text containsString:kw]; } @catch (NSException *e) { hit = NO; }
+        if (!hit) continue;
+
+        gKeywordHits++;
+        if (gKeywordHits <= 25) {
+            TLog(ChKeyword, @"屏蔽：%@", text.length > 60 ? [text substringToIndex:60] : text);
+        }
+        if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, @"");
+        return;
     }
     if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
 }
@@ -856,9 +1462,12 @@ static void InstallAllHooks(void) {
     if (gInstallRunning) return;
     gInstallRunning = YES;
     @autoreleasepool {
-        TLog(ChScan, @"===== 开始安装 hooks (v14) =====");
+        TLog(ChScan, @"===== 开始安装 hooks (v15) =====");
         @try { InstallMsgHooks(); }      @catch (NSException *e) { TLog(ChScan, @"消息 hook 异常 %@", e.reason); }
+        @try { InstallGiftStatHooks(); } @catch (NSException *e) { TLog(ChScan, @"礼物统计 hook 异常 %@", e.reason); }
         @try { InstallGiftHooks(); }     @catch (NSException *e) { TLog(ChScan, @"礼物 hook 异常 %@", e.reason); }
+        @try { InstallEnterHooks(); }    @catch (NSException *e) { TLog(ChScan, @"进场 hook 异常 %@", e.reason); }
+        @try { InstallFakeHooks(); }     @catch (NSException *e) { TLog(ChScan, @"伪装 hook 异常 %@", e.reason); }
         @try { InstallBadgeHooks(); }    @catch (NSException *e) { TLog(ChScan, @"红点 hook 异常 %@", e.reason); }
         @try { InstallRoomAdHooks(); }   @catch (NSException *e) { TLog(ChScan, @"房间广告 hook 异常 %@", e.reason); }
         @try { InstallKeywordHooks(); }  @catch (NSException *e) { TLog(ChScan, @"关键词 hook 异常 %@", e.reason); }
@@ -968,7 +1577,7 @@ static NSString *StatusSection(void) {
 
 static NSString *FullReport(void) {
     NSMutableString *s = [NSMutableString string];
-    [s appendString:@"TT 增强 v14 · 多功能版\n"];
+    [s appendString:@"TT 增强 v15 · 多功能版\n"];
     [s appendFormat:@"宿主 %@ %@(%@)\n", [[NSBundle mainBundle] bundleIdentifier],
         gRealShort, gRealBuild];
     [s appendString:StatusSection()];
@@ -1103,70 +1712,114 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 
 #pragma mark - 面板
 
-@interface TTSPanelVC : UIViewController
+#pragma mark - 面板（独立窗口，不再用 present，避免盖在房间窗口下面）
+
+static void HidePanel(void);
+
+@interface TTSPanelVC : UIViewController <UIGestureRecognizerDelegate>
 @end
 
 @implementation TTSPanelVC {
     UISegmentedControl *_seg;
     UIView *_pageFunc;
+    UIView *_pageFake;
     UIView *_pageLog;
     UITextView *_tv;
     UILabel *_stat;
     UIScrollView *_chipBar;
     TTLogCh _filter;
     NSMutableArray<UIButton *> *_chips;
+    NSMutableArray<UIButton *> *_fakeBtns;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"TT 增强 v14";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.navigationController.navigationBar.tintColor = BrandBlue();
     _chips = [NSMutableArray array];
+    _fakeBtns = [NSMutableArray array];
+    _filter = ChCore;
 
-    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"日志"]];
+    // 自绘顶栏：不再依赖导航控制器，窗口直接承载
+    UIView *header = [UIView new];
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:header];
+
+    UILabel *title = RowLabel(@"TT 增强 v15", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:title];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setTitle:@"关闭" forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [close setTitleColor:BrandBlue() forState:UIControlStateNormal];
+    [close addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
+    close.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:close];
+
+    UIButton *refresh = [UIButton buttonWithType:UIButtonTypeSystem];
+    [refresh setTitle:@"刷新" forState:UIControlStateNormal];
+    refresh.titleLabel.font = [UIFont systemFontOfSize:15];
+    [refresh setTitleColor:BrandBlue() forState:UIControlStateNormal];
+    [refresh addTarget:self action:@selector(onRefresh) forControlEvents:UIControlEventTouchUpInside];
+    refresh.translatesAutoresizingMaskIntoConstraints = NO;
+    [header addSubview:refresh];
+
+    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"伪装", @"日志"]];
     _seg.selectedSegmentIndex = 0;
     [_seg addTarget:self action:@selector(onSeg:) forControlEvents:UIControlEventValueChanged];
     _seg.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_seg];
 
     _pageFunc = [self buildFuncPage];
+    _pageFake = [self buildFakePage];
     _pageLog  = [self buildLogPage];
     [self.view addSubview:_pageFunc];
+    [self.view addSubview:_pageFake];
     [self.view addSubview:_pageLog];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [_seg.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+    NSMutableArray *cs = [NSMutableArray array];
+    [cs addObjectsFromArray:@[
+        [header.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [header.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+        [header.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+        [header.heightAnchor constraintEqualToConstant:44],
+
+        [title.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
+        [title.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+
+        [close.trailingAnchor constraintEqualToAnchor:header.trailingAnchor constant:-16],
+        [close.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+
+        [refresh.trailingAnchor constraintEqualToAnchor:close.leadingAnchor constant:-16],
+        [refresh.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
+
+        [_seg.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:4],
         [_seg.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [_seg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [_seg.heightAnchor constraintEqualToConstant:32],
-
-        [_pageFunc.topAnchor constraintEqualToAnchor:_seg.bottomAnchor constant:8],
-        [_pageFunc.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [_pageFunc.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [_pageFunc.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-
-        [_pageLog.topAnchor constraintEqualToAnchor:_seg.bottomAnchor constant:8],
-        [_pageLog.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-        [_pageLog.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [_pageLog.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
     ]];
+    for (UIView *p in @[_pageFunc, _pageFake, _pageLog]) {
+        [cs addObjectsFromArray:@[
+            [p.topAnchor constraintEqualToAnchor:_seg.bottomAnchor constant:8],
+            [p.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
+            [p.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
+            [p.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:cs];
+
+    _pageFake.hidden = YES;
     _pageLog.hidden = YES;
 
-    self.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStyleDone
-                                        target:self action:@selector(onClose)];
-    self.navigationItem.rightBarButtonItems = @[
-        [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain
-                                        target:self action:@selector(onCopy)],
-        [[UIBarButtonItem alloc] initWithTitle:@"刷新" style:UIBarButtonItemStylePlain
-                                        target:self action:@selector(onRefresh)]];
+    [self refreshFakeRows];
+    dispatch_async(dispatch_get_main_queue(), ^{ [self onRefresh]; });
 }
 
+- (void)onClose { HidePanel(); }
+
 - (UIView *)swRow:(TTFeat)f {
-    // 注意：desc 是 C 字符串且含中文，必须用 stringWithUTF8String 转，
-    // 直接 %s 会按系统编码解释，中文就变成 Ea1%o... 这种乱码。
+    // desc 是 C 字符串且含中文，必须用 stringWithUTF8String 转，直接 %s 会乱码
     NSString *desc = [NSString stringWithUTF8String:kFeat[f].desc] ?: @"";
     NSString *sub = [NSString stringWithFormat:@"%@%@", desc,
                      kFeat[f].risky ? @"（实验）" : @""];
@@ -1188,11 +1841,15 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
         [self swRow:FeatRecall],
         [self swRow:FeatRevoke],
     ]);
-    UIView *roomCard = Card(@"房间视觉", @[
+    UIView *roomCard = Card(@"房间", @[
         [self swRow:FeatGift],
+        [self swRow:FeatEnterHide],
+        [self swRow:FeatGiftStat],
+        [self swRow:FeatWelcome],
+        ButtonRow(@"设置欢迎语模板…", self, @selector(onEditWelcome)),
         [self swRow:FeatKeyword],
-        [self swRow:FeatBarrage],
         ButtonRow(@"设置屏蔽关键词…", self, @selector(onEditKeywords)),
+        [self swRow:FeatBarrage],
         ButtonRow(@"弹幕字号：默认 / 22 / 26 / 30", self, @selector(onBarrageFont)),
         ButtonRow(@"弹幕颜色：默认 / 白 / 黄 / 青 / 粉", self, @selector(onBarrageColor)),
     ]);
@@ -1230,6 +1887,146 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     ]];
     return sv;
 }
+
+#pragma mark 伪装页
+
+- (NSString *)fakeDisplay:(int)i {
+    NSString *k = FakeKey(i);
+    if (kFake[i].isText) {
+        NSString *s = FakeStr(k);
+        if (!s.length) return @"不改";
+        return s.length > 8 ? [[s substringToIndex:8] stringByAppendingString:@"…"] : s;
+    }
+    NSInteger v = FakeInt(k);
+    if (v < 0) return @"不改";
+    return [NSString stringWithFormat:@"%ld", (long)v];
+}
+
+- (UIView *)fakeRow:(int)i {
+    UIView *row = [UIView new];
+    NSString *t = [NSString stringWithUTF8String:kFake[i].title] ?: @"?";
+    NSString *h = [NSString stringWithUTF8String:kFake[i].hint] ?: @"";
+
+    UILabel *l = RowLabel(t, 15, UIFontWeightRegular, [UIColor labelColor]);
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:l];
+
+    UILabel *s = RowLabel(h, 11, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+    s.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:s];
+
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.tag = i;
+    b.titleLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+    [b setTitleColor:BrandBlue() forState:UIControlStateNormal];
+    [b setTitle:[self fakeDisplay:i] forState:UIControlStateNormal];
+    [b addTarget:self action:@selector(onFakeTap:) forControlEvents:UIControlEventTouchUpInside];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:b];
+    [_fakeBtns addObject:b];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [l.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [l.topAnchor constraintEqualToAnchor:row.topAnchor constant:8],
+        [s.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [s.topAnchor constraintEqualToAnchor:l.bottomAnchor constant:1],
+        [b.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [b.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [b.widthAnchor constraintGreaterThanOrEqualToConstant:64],
+        [row.heightAnchor constraintEqualToConstant:52],
+    ]];
+    return row;
+}
+
+- (UIView *)buildFakePage {
+    UIScrollView *sv = [UIScrollView new];
+    sv.alwaysBounceVertical = YES;
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *master = Card(@"总开关", @[
+        [self swRow:FeatPostFake],
+        [self swRow:FeatProfileFake],
+    ]);
+
+    UIView *postCard = Card(@"帖子数字（动态 / 圈子 / 图文卡）", @[
+        [self fakeRow:0], [self fakeRow:1], [self fakeRow:2], [self fakeRow:3],
+    ]);
+    UIView *profCard = Card(@"我的主页 / 个人卡", @[
+        [self fakeRow:4], [self fakeRow:5], [self fakeRow:6], [self fakeRow:7],
+        [self fakeRow:8], [self fakeRow:9], [self fakeRow:10], [self fakeRow:11],
+    ]);
+    UIView *textCard = Card(@"文本", @[
+        [self fakeRow:12], [self fakeRow:13],
+    ]);
+
+    UILabel *note = RowLabel(@"点右边的数字直接改；填 -1 表示这一项不伪装。所有数字只改本机显示，"
+                             @"服务器和别人看到的仍是真实值，贵族特权与等级权益也不会真有。",
+                             11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+    note.numberOfLines = 0;
+    UIView *noteCard = Card(@"说明", @[note]);
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:
+        @[master, postCard, profCard, textCard, noteCard]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [sv addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:sv.topAnchor constant:12],
+        [stack.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:sv.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:sv.widthAnchor constant:-32],
+    ]];
+    return sv;
+}
+
+- (void)refreshFakeRows {
+    for (UIButton *b in _fakeBtns) {
+        NSInteger i = b.tag;
+        if (i < 0 || i >= kFakeCount) continue;
+        [b setTitle:[self fakeDisplay:(int)i] forState:UIControlStateNormal];
+    }
+}
+
+- (void)onFakeTap:(UIButton *)b {
+    int i = (int)b.tag;
+    if (i < 0 || i >= kFakeCount) return;
+    NSString *key = FakeKey(i);
+    NSString *title = [NSString stringWithUTF8String:kFake[i].title] ?: @"?";
+
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:title
+                         message:(kFake[i].isText ? @"留空 = 不伪装" : @"填 -1 = 这一项不伪装")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        if (kFake[i].isText) tf.text = FakeStr(key) ?: @"";
+        else {
+            NSInteger v = FakeInt(key);
+            tf.text = [NSString stringWithFormat:@"%ld", (long)v];
+            tf.keyboardType = UIKeyboardTypeNumberPad;
+        }
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) ws = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *a) {
+        NSString *t = ac.textFields.firstObject.text ?: @"";
+        t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (kFake[i].isText) {
+            FakeSetStr(key, t);
+        } else {
+            FakeSetInt(key, t.length ? (NSInteger)[t integerValue] : -1);
+        }
+        TLog(kFake[i].feat == FeatPostFake ? ChPost : ChProfile,
+             @"%@ → %@", title, t.length ? t : @"不改");
+        [ws refreshFakeRows];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+#pragma mark 日志页
 
 - (UIView *)buildLogPage {
     UIView *v = [UIView new];
@@ -1307,11 +2104,23 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     [self onRefresh];
 }
 
+- (void)showLog:(TTLogCh)ch {
+    _filter = ch;
+    _seg.selectedSegmentIndex = 2;
+    _pageFunc.hidden = YES;
+    _pageFake.hidden = YES;
+    _pageLog.hidden = NO;
+    [self updateChips];
+    [self refreshLogText];
+}
+
 - (void)onSeg:(UISegmentedControl *)s {
-    BOOL funcPage = (s.selectedSegmentIndex == 0);
-    _pageFunc.hidden = !funcPage;
-    _pageLog.hidden = funcPage;
-    if (!funcPage) [self refreshLogText];
+    NSInteger i = s.selectedSegmentIndex;
+    _pageFunc.hidden = (i != 0);
+    _pageFake.hidden = (i != 1);
+    _pageLog.hidden  = (i != 2);
+    if (i == 1) [self refreshFakeRows];
+    if (i == 2) [self refreshLogText];
 }
 
 - (void)onChip:(UIButton *)b {
@@ -1338,6 +2147,7 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
         }
         _stat.text = m;
     }
+    [self refreshFakeRows];
 }
 
 - (void)onFeat:(UISwitch *)s {
@@ -1345,28 +2155,49 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     if (f < 0 || f >= FeatCount) return;
     BOOL on = s.isOn;
 
-    // 深色 / 浅色 互斥
-    if (f == FeatDark && on && FeatOn(FeatLight)) {
-        FeatSet(FeatLight, NO);
-    }
-    if (f == FeatLight && on && FeatOn(FeatDark)) {
-        FeatSet(FeatDark, NO);
-    }
+    if (f == FeatDark && on && FeatOn(FeatLight)) FeatSet(FeatLight, NO);
+    if (f == FeatLight && on && FeatOn(FeatDark)) FeatSet(FeatDark, NO);
 
     FeatSet(f, on);
     TLog(kFeat[f].ch, @"%@ 切到 %@", FName(f), on ? @"开" : @"关");
 
-    if (f == FeatDark || f == FeatLight) {
-        ApplyTheme();
-    }
+    if (f == FeatDark || f == FeatLight) ApplyTheme();
+    if (f == FeatGiftStat) ApplyStatVisible();
     [self onRefresh];
 }
 
 - (void)onAllOff {
     for (int i = 0; i < FeatCount; i++) FeatSet((TTFeat)i, NO);
     ApplyTheme();
+    ApplyStatVisible();
     TLog(ChCore, @"已全部关闭（急停）");
-    [self dismissViewControllerAnimated:YES completion:nil];
+    HidePanel();
+}
+
+- (void)onEditWelcome {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    NSString *cur = [u stringForKey:@"ttvc_welcome_text"];
+    if (![cur isKindOfClass:[NSString class]]) cur = @"";
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:@"欢迎语模板"
+                         message:@"{name} 会替换成进房用户昵称，最多 60 字"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = cur;
+        tf.placeholder = @"欢迎 {name} 进入直播间～";
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) ws = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *a) {
+        NSString *t = ac.textFields.firstObject.text ?: @"";
+        [u setObject:t forKey:@"ttvc_welcome_text"];
+        [u synchronize];
+        TLog(ChWelcome, @"模板 → %@", t);
+        [ws onRefresh];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)onEditKeywords {
@@ -1429,7 +2260,7 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 - (void)onProbe {
     UIAlertController *ac = [UIAlertController
         alertControllerWithTitle:@"探测类名"
-                         message:@"输入关键词，例如 Profile / Personal / Praise / Enter。结果写进「日志 → 安装」"
+                         message:@"输入关键词，例如 Profile / Personal / Praise / Mic。结果写进「日志 → 安装」"
                   preferredStyle:UIAlertControllerStyleAlert];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"Profile";
@@ -1447,12 +2278,7 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
             (void)ProbeClasses(kw);
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!ws) return;
-                _filter = ChScan;
-                [_seg setSelectedSegmentIndex:1];
-                _pageFunc.hidden = YES;
-                _pageLog.hidden = NO;
-                [ws updateChips];
-                [ws refreshLogText];
+                [ws showLog:ChScan];
             });
         });
     }]];
@@ -1483,21 +2309,50 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     TLog(ChCore, @"完整日志已复制到剪贴板");
 }
 
-- (void)onClose {
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
 @end
 
-#pragma mark - 面板手势
+#pragma mark - 面板窗口
 
-static UIWindow *TopWindow(void) {
-    UIWindow *best = nil;
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (!w.isHidden && w.alpha > 0.01) best = w;
-    }
-    return best ?: [UIApplication sharedApplication].keyWindow;
+static BOOL gPanelOpening;
+
+static void HidePanel(void) {
+    if (!gPanelWin) return;
+    UIWindow *w = gPanelWin;
+    gPanelWin = nil;
+    w.hidden = YES;
+    w.rootViewController = nil;
+    @try { [KeyWin() makeKeyWindow]; } @catch (NSException *e) {}
+    TLog(ChCore, @"面板已关闭");
 }
+
+static void ShowPanel(void) {
+    if (gPanelWin || gPanelOpening) return;
+    gPanelOpening = YES;
+    @try {
+        UIWindow *key = KeyWin();
+        UIWindow *w = nil;
+        if (key.windowScene) w = [[UIWindow alloc] initWithWindowScene:key.windowScene];
+        else                 w = [[UIWindow alloc] init];
+        if (!w) { TLog(ChCore, @"面板打开失败：建窗口失败"); gPanelOpening = NO; return; }
+
+        w.frame = [UIScreen mainScreen].bounds;
+        // 关键修复：窗口层级压过房间自己的窗口，否则面板会被盖住且点不到
+        w.windowLevel = UIWindowLevelAlert + 50;
+        w.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        TTSPanelVC *vc = [TTSPanelVC new];
+        w.rootViewController = vc;
+        gPanelWin = w;
+        w.hidden = NO;
+        [w makeKeyAndVisible];
+        TLog(ChCore, @"面板已打开（独立窗口 · level=%.0f）", w.windowLevel);
+    } @catch (NSException *e) {
+        TLog(ChCore, @"面板打开异常 %@", e.reason);
+        gPanelWin = nil;
+    }
+    gPanelOpening = NO;
+}
+
+#pragma mark - 面板手势
 
 @interface TTSPanelHook : NSObject <UIGestureRecognizerDelegate>
 + (instancetype)shared;
@@ -1514,23 +2369,26 @@ static UIWindow *TopWindow(void) {
 }
 
 - (void)attach {
-    for (UIWindow *w in [UIApplication sharedApplication].windows) {
-        if (w.isHidden) continue;
-        BOOL has = NO;
-        for (UIGestureRecognizer *g in w.gestureRecognizers) {
-            if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
-                ((UILongPressGestureRecognizer *)g).numberOfTouchesRequired == 1) { has = YES; break; }
-        }
-        if (has) continue;
-        UILongPressGestureRecognizer *lp =
-            [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPress:)];
-        lp.minimumPressDuration = 0.8;
-        lp.numberOfTouchesRequired = 1;
-        lp.cancelsTouchesInView = NO;
-        lp.delegate = self;
-        [w addGestureRecognizer:lp];
-        TLog(ChCore, @"面板手势已挂在窗口 %@", NSStringFromClass([w class]));
+    // 只挂一个窗口（key window），并且跳过自己的两个浮层窗口。
+    // 之前给所有窗口都挂，房间里会出现多个识别器同时触发 → 重复打开面板 → 卡死。
+    UIWindow *w = KeyWin();
+    if (!w) return;
+    if (gPanelWin && w == gPanelWin) return;
+
+    for (UIGestureRecognizer *g in w.gestureRecognizers) {
+        if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
+            ((UILongPressGestureRecognizer *)g).numberOfTouchesRequired == 1) return;
     }
+
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPress:)];
+    lp.minimumPressDuration = 0.8;
+    lp.numberOfTouchesRequired = 1;
+    lp.cancelsTouchesInView = NO;
+    lp.delaysTouchesBegan = NO;
+    lp.delegate = self;
+    [w addGestureRecognizer:lp];
+    TLog(ChCore, @"面板手势已挂在窗口 %@", NSStringFromClass([w class]));
     ApplyTheme();
 }
 
@@ -1541,31 +2399,25 @@ static UIWindow *TopWindow(void) {
 
 - (void)onLongPress:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
-    @try {
-        UIViewController *root = TopWindow().rootViewController;
-        while (root.presentedViewController) root = root.presentedViewController;
-        if (!root) { TLog(ChCore, @"面板打开失败：没有 rootViewController"); return; }
-        UINavigationController *nav =
-            [[UINavigationController alloc] initWithRootViewController:[TTSPanelVC new]];
-        nav.modalPresentationStyle = UIModalPresentationPageSheet;
-        [root presentViewController:nav animated:YES completion:nil];
-        TLog(ChCore, @"面板已打开");
-    } @catch (NSException *e) {
-        TLog(ChCore, @"面板打开异常 %@", e.reason);
-    }
+    if (gPanelWin) return;          // 已开就忽略，避免重复
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // 延后一拍：房间手势正在处理时不抢主线程
+        ShowPanel();
+    });
 }
 
 @end
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 14;
+static const NSInteger kBuildNo = 15;
 
 __attribute__((constructor)) static void TTVInit(void) {
     @autoreleasepool {
         gT0 = CFAbsoluteTimeGetCurrent();
         InstallCrashCatcher();
         FeatLoad();
+        FakeInitDefaults();
 
         NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
         NSInteger build = [u integerForKey:@"ttvc_build"];
@@ -1617,6 +2469,10 @@ __attribute__((constructor)) static void TTVInit(void) {
                     @try { [[TTSPanelHook shared] attach]; } @catch (NSException *e) {}
                 });
             }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                @try { ApplyStatVisible(); } @catch (NSException *e) {}
+            });
         }];
 
         [[NSNotificationCenter defaultCenter]
