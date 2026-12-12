@@ -5631,6 +5631,11 @@ static BOOL IsInVoiceRoom(void);
 // 观众，就克隆这份样本、把里面的用户模型换成缓存里的真人，再走同一个入口投进去。
 // 因为是同一个类、同一套布局代码，渲染结果和真人进房完全一致。
 
+// TT 的公屏控件没有公开头文件，这里只为了通过编译期检查
+@protocol TTVMsgControlLike <NSObject>
+- (void)addMsgToDealMessages:(id)msg;
+@end
+
 static __weak id        gNatMsgCtl;     // RealTimeVoiceMessageControl 实例
 static __weak id        gNatMicCtl;     // RealTimeMicControl 实例
 static id               gNatEnterTpl;   // 官方的「进入房间」消息样本
@@ -5742,12 +5747,19 @@ static id TTVCloneObject(id src) {
                     if (v) { object_setIvar(dst, ivs[i], v); TTVKeep(v); }
                 } @catch (NSException *e) {}
             } else {
-                size_t sz = ivar_getSize(ivs[i]);
+                // 标量字段照着偏移整段搬。运行时不公开 ivar 的长度，
+                // 就用「下一个 ivar 的偏移 / 类实例总大小」当边界。
                 ptrdiff_t off = ivar_getOffset(ivs[i]);
+                ptrdiff_t end = (ptrdiff_t)class_getInstanceSize(k);
+                for (unsigned int j = 0; j < n; j++) {
+                    ptrdiff_t o2 = ivar_getOffset(ivs[j]);
+                    if (o2 > off && o2 < end) end = o2;
+                }
+                ptrdiff_t sz = end - off;
                 if (sz > 0 && sz <= 64) {
                     @try {
                         memcpy((char *)(__bridge void *)dst + off,
-                               (char *)(__bridge void *)src + off, sz);
+                               (char *)(__bridge void *)src + off, (size_t)sz);
                     } @catch (NSException *e) {}
                 }
             }
@@ -5935,7 +5947,7 @@ static BOOL TTRoomNativeArrive(NSDictionary *d) {
     }
 
     @try {
-        [ctl addMsgToDealMessages:clone];
+        [(id<TTVMsgControlLike>)ctl addMsgToDealMessages:clone];
         return YES;
     } @catch (NSException *e) {
         TLog(ChCrash, @"原生进房投递失败：%@", e.reason);
