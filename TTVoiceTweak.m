@@ -5700,6 +5700,9 @@ static void TTVForceText(UIView *v, NSString *t) {
     } @catch (NSException *e) {}
 }
 
+static NSString *gAvatarIdent;
+static UIView   *gAvatarFoundView;
+
 static UIButton *gSideBtn;
 static __weak UIView *gSideAnchor;
 static NSString *gSideIdent;
