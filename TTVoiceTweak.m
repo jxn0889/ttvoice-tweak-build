@@ -1,5 +1,5 @@
 //
-//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v13
+//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v14
 //
 //  v13 相对 v12 的变化：
 //    1. 功能从 3 个扩到 11 个，全部表驱动（kFeat[] 一张表决定面板、开关、日志通道）。
@@ -43,6 +43,8 @@ typedef NS_ENUM(NSInteger, TTLogCh) {
     ChRevoke,     // 防撤回
     ChGift,       // 礼物动画
     ChBadge,      // 红点
+    ChKeyword,    // 关键词屏蔽
+    ChBarrage,    // 弹幕
     ChTheme,      // 主题
     ChSpoof,      // 版本伪装
     ChCrash,      // 崩溃
@@ -61,6 +63,8 @@ static NSString *ChName(TTLogCh c) {
         case ChRevoke: return @"防撤回";
         case ChGift:   return @"礼物动画";
         case ChBadge:  return @"红点";
+        case ChKeyword: return @"关键词";
+        case ChBarrage: return @"弹幕";
         case ChTheme:  return @"主题";
         case ChSpoof:  return @"版本伪装";
         case ChCrash:  return @"崩溃";
@@ -78,6 +82,8 @@ static NSUInteger ChCap(TTLogCh c) {
         case ChInter:
         case ChReward: return 60;
         case ChGift:   return 60;
+        case ChKeyword: return 60;
+        case ChBarrage: return 40;
         case ChBadge:  return 40;
         default:       return 30;
     }
@@ -131,6 +137,8 @@ typedef NS_ENUM(NSInteger, TTFeat) {
     FeatRevoke,
     FeatGift,
     FeatBadge,
+    FeatKeyword,
+    FeatBarrage,
     FeatDark,
     FeatLight,
     FeatSpoof,
@@ -155,6 +163,8 @@ static const FeatMeta kFeat[FeatCount] = {
     [FeatRevoke] = {"ttvc_f_revoke",    "防撤回",     "拦住删除调用，消息留在本地",        NO,  YES, ChRevoke},
     [FeatGift]   = {"ttvc_f_gift",      "礼物动画",   "礼物照收，动画视图隐藏",            NO,  YES, ChGift},
     [FeatBadge]  = {"ttvc_f_badge",     "红点清零",   "徽标数字强制写 0",                  NO,  YES, ChBadge},
+    [FeatKeyword] = {"ttvc_f_keyword",  "关键词屏蔽", "含关键词的文本在本地显示为空",      NO,  YES, ChKeyword},
+    [FeatBarrage] = {"ttvc_f_barrage",  "弹幕增强",   "改写弹幕字号与颜色",                NO,  YES, ChBarrage},
     [FeatDark]   = {"ttvc_f_dark",      "强制深色",   "所有窗口切 Dark 外观",              NO,  YES, ChTheme},
     [FeatLight]  = {"ttvc_f_light",     "强制浅色",   "所有窗口切 Light 外观",             NO,  YES, ChTheme},
     [FeatSpoof]  = {"ttvc_f_spoof",     "版本伪装",   "Bundle 版本号改成目标值",           NO,  YES, ChSpoof},
@@ -508,6 +518,13 @@ static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlo
         case 1: {
             if (ret == RET_VOID) {
                 method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1) {
+                    // 红点：单参数写数字的方法，直接把值改成 0
+                    if (feat == FeatBadge && FeatOn(FeatBadge)) {
+                        TLog(ChBadge, @"清零 %c[%@ %@]", sig, cn, sn);
+                        @try { ((void (*)(id, SEL, uint64_t))orig)(self, _cmd, 0); }
+                        @catch (NSException *e) {}
+                        return;
+                    }
                     HIT_PRE();
                     if (feat == FeatGift) HideAnimView(self);
                     CALL1_VOID(a1);
@@ -668,6 +685,12 @@ static void InstallGiftHooks(void) {
 static void InstallBadgeHooks(void) {
     Class bc = objc_getClass("TTBadgeCenter");
     HookMethod(bc, sel_registerName("setBadgeNumber:forKey:"), NO, FeatBadge, YES, "badge");
+
+    // 第二层：节点级清零，防止某个入口绕过 Center 直接写节点
+    Class node = objc_getClass("TTBadgeNode");
+    HookMethod(node, sel_registerName("setBadgeNumber:"), NO, FeatBadge, YES, "badge-node");
+    HookMethod(node, sel_registerName("setTotalNumber:"), NO, FeatBadge, YES, "badge-node");
+    HookMethod(node, sel_registerName("refreshTotalNumber"), NO, FeatBadge, YES, "badge-node");
 }
 
 static void InstallRoomAdHooks(void) {
@@ -675,15 +698,171 @@ static void InstallRoomAdHooks(void) {
     HookMethod(msg, sel_registerName("preDeal"), NO, FeatRoomAd, YES, "room-ad");
 }
 
+#pragma mark - 关键词屏蔽
+
+static NSArray<NSString *> *gKeywords;
+static void (*gOrigLabelSetText)(id, SEL, NSString *);
+
+static void LoadKeywords(void) {
+    NSArray *a = [[NSUserDefaults standardUserDefaults] arrayForKey:@"ttvc_keywords"];
+    NSMutableArray *m = [NSMutableArray array];
+    for (id v in a) {
+        if (![v isKindOfClass:[NSString class]]) continue;
+        NSString *s = [(NSString *)v stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length >= 1 && s.length <= 40) [m addObject:s];
+    }
+    gKeywords = [m copy];
+}
+
+static void SaveKeywords(NSArray<NSString *> *list) {
+    [[NSUserDefaults standardUserDefaults] setObject:(list ?: @[]) forKey:@"ttvc_keywords"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    LoadKeywords();
+}
+
+static void TTVSetText(id self, SEL _cmd, NSString *text) {
+    if (gFeat[FeatKeyword] && text.length > 0 && text.length <= 300 && gKeywords.count) {
+        for (NSString *kw in gKeywords) {
+            if ([text containsString:kw]) {
+                TLog(ChKeyword, @"屏蔽：%@", text.length > 60 ? [text substringToIndex:60] : text);
+                if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, @"");
+                return;
+            }
+        }
+    }
+    if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
+}
+
+static void InstallKeywordHooks(void) {
+    LoadKeywords();
+    Method m = class_getInstanceMethod([UILabel class], @selector(setText:));
+    if (!m) { gHookMiss++; return; }
+    gOrigLabelSetText = (void *)method_getImplementation(m);
+    method_setImplementation(m, (IMP)TTVSetText);
+    gHookOK++;
+    gFeatHook[FeatKeyword]++;
+    TLog(ChScan, @"已装 -[UILabel setText:] → 关键词屏蔽（当前词表 %lu 个）",
+         (unsigned long)gKeywords.count);
+}
+
+#pragma mark - 弹幕
+
+static void (*gOrigBarrageReceive)(id, SEL, id);
+static NSUInteger gBarrageSeen;
+
+static void TTVBarrageReceive(id self, SEL _cmd, id desc) {
+    if (!gFeat[FeatBarrage] || !desc) {
+        if (gOrigBarrageReceive) gOrigBarrageReceive(self, _cmd, desc);
+        return;
+    }
+    @try {
+        SEL ps = sel_registerName("params");
+        if ([desc respondsToSelector:ps]) {
+            id p = ((id (*)(id, SEL))objc_msgSend)(desc, ps);
+            if ([p isKindOfClass:[NSDictionary class]] && [p respondsToSelector:@selector(setObject:forKey:)]) {
+                NSMutableDictionary *d = (NSMutableDictionary *)p;
+                NSString *txt = d[@"text"];
+                if (![txt isKindOfClass:[NSString class]]) txt = d[@"kBarrageRendererDescriptorText"];
+                if (gBarrageSeen < 8) {
+                    TLog(ChBarrage, @"收到弹幕 text=%@ 键=%@",
+                         [txt isKindOfClass:[NSString class]] ? txt : @"(无 text 键)",
+                         [[d allKeys] componentsJoinedByString:@","]);
+                    gBarrageSeen++;
+                }
+                NSInteger fs = [[NSUserDefaults standardUserDefaults] integerForKey:@"ttvc_barr_font"];
+                if (fs > 0) {
+                    if ([d objectForKey:@"fontSize"]) d[@"fontSize"] = @(fs);
+                    if ([d objectForKey:@"font"])     d[@"font"] = @(fs);
+                }
+                NSInteger cc = [[NSUserDefaults standardUserDefaults] integerForKey:@"ttvc_barr_color"];
+                if (cc > 0) {
+                    NSArray *cols = @[[UIColor whiteColor], [UIColor yellowColor],
+                                      [UIColor cyanColor], [UIColor magentaColor]];
+                    if (cc - 1 < (NSInteger)cols.count) {
+                        if ([d objectForKey:@"textColor"]) d[@"textColor"] = cols[cc - 1];
+                    }
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        TLog(ChBarrage, @"改写失败 %@", e.reason);
+    }
+    if (gOrigBarrageReceive) gOrigBarrageReceive(self, _cmd, desc);
+}
+
+static void InstallBarrageHooks(void) {
+    Class br = objc_getClass("BarrageRenderer");
+    if (!br) { gHookMiss++; return; }
+    Method m = class_getInstanceMethod(br, sel_registerName("receive:"));
+    if (!m) { gHookMiss++; return; }
+    gOrigBarrageReceive = (void *)method_getImplementation(m);
+    method_setImplementation(m, (IMP)TTVBarrageReceive);
+    gHookOK++;
+    gFeatHook[FeatBarrage]++;
+    TLog(ChScan, @"已装 -[BarrageRenderer receive:] → 弹幕增强");
+}
+
+#pragma mark - 类名探测
+
+/// 遍历已加载类，把类名含 keyword 的类连同前几个方法写进「安装」日志。
+/// 用途：主页 / 点赞分享 / 进场提示这些静态符号定位不到的界面，先在真机上探出真实类名。
+static NSString *ProbeClasses(NSString *keyword) {
+    if (!keyword.length) return @"请先输入关键词";
+    int total = objc_getClassList(NULL, 0);
+    if (total <= 0) return @"没有可探测的类";
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(total + 1));
+    if (!list) return @"内存不足";
+    total = objc_getClassList(list, total);
+
+    NSMutableArray *hit = [NSMutableArray array];
+    const char *kw = keyword.UTF8String;
+    for (int i = 0; i < total && hit.count < 60; i++) {
+        @autoreleasepool {
+            Class c = list[i];
+            if (!c) continue;
+            const char *cn = class_getName(c);
+            if (!cn || !*cn) continue;
+            if (!strcasestr(cn, kw)) continue;
+
+            NSMutableString *line = [NSMutableString stringWithString:
+                ([NSString stringWithUTF8String:cn] ?: @"?")];
+            unsigned int mc = 0;
+            Method *ms = class_copyMethodList(c, &mc);
+            if (ms) {
+                [line appendString:@"  →  "];
+                for (unsigned int j = 0; j < mc && j < 4; j++) {
+                    const char *sn2 = sel_getName(method_getName(ms[j]));
+                    if (sn2) [line appendFormat:@"%@ ", [NSString stringWithUTF8String:sn2]];
+                }
+                free(ms);
+            }
+            [hit addObject:line];
+        }
+    }
+    free(list);
+
+    NSMutableString *out = [NSMutableString stringWithFormat:@"探测「%@」命中 %lu 类", keyword, (unsigned long)hit.count];
+    if (!hit.count) [out appendString:@"：没有匹配，换个关键词试试"];
+    for (NSString *l in hit) {
+        [out appendFormat:@"\n  %@", l];
+        TLog(ChScan, @"探测 %@", l);
+    }
+    TLog(ChScan, @"%@", out);
+    return out;
+}
+
 static void InstallAllHooks(void) {
     if (gInstallRunning) return;
     gInstallRunning = YES;
     @autoreleasepool {
-        TLog(ChScan, @"===== 开始安装 hooks (v13) =====");
+        TLog(ChScan, @"===== 开始安装 hooks (v14) =====");
         @try { InstallMsgHooks(); }      @catch (NSException *e) { TLog(ChScan, @"消息 hook 异常 %@", e.reason); }
         @try { InstallGiftHooks(); }     @catch (NSException *e) { TLog(ChScan, @"礼物 hook 异常 %@", e.reason); }
         @try { InstallBadgeHooks(); }    @catch (NSException *e) { TLog(ChScan, @"红点 hook 异常 %@", e.reason); }
         @try { InstallRoomAdHooks(); }   @catch (NSException *e) { TLog(ChScan, @"房间广告 hook 异常 %@", e.reason); }
+        @try { InstallKeywordHooks(); }  @catch (NSException *e) { TLog(ChScan, @"关键词 hook 异常 %@", e.reason); }
+        @try { InstallBarrageHooks(); }  @catch (NSException *e) { TLog(ChScan, @"弹幕 hook 异常 %@", e.reason); }
         @try { InstallAdHooks(); }       @catch (NSException *e) { TLog(ChScan, @"广告 hook 异常 %@", e.reason); }
         TLog(ChScan, @"===== 安装完成：成功 %lu · 跳过 %lu =====",
              (unsigned long)gHookOK, (unsigned long)gHookMiss);
@@ -789,7 +968,7 @@ static NSString *StatusSection(void) {
 
 static NSString *FullReport(void) {
     NSMutableString *s = [NSMutableString string];
-    [s appendString:@"TT 增强 v13 · 多功能版\n"];
+    [s appendString:@"TT 增强 v14 · 多功能版\n"];
     [s appendFormat:@"宿主 %@ %@(%@)\n", [[NSBundle mainBundle] bundleIdentifier],
         gRealShort, gRealBuild];
     [s appendString:StatusSection()];
@@ -940,7 +1119,7 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"TT 增强 v13";
+    self.title = @"TT 增强 v14";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.navigationController.navigationBar.tintColor = BrandBlue();
     _chips = [NSMutableArray array];
@@ -986,7 +1165,10 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 }
 
 - (UIView *)swRow:(TTFeat)f {
-    NSString *sub = [NSString stringWithFormat:@"%s%@", kFeat[f].desc,
+    // 注意：desc 是 C 字符串且含中文，必须用 stringWithUTF8String 转，
+    // 直接 %s 会按系统编码解释，中文就变成 Ea1%o... 这种乱码。
+    NSString *desc = [NSString stringWithUTF8String:kFeat[f].desc] ?: @"";
+    NSString *sub = [NSString stringWithFormat:@"%@%@", desc,
                      kFeat[f].risky ? @"（实验）" : @""];
     return SwitchRow(FName(f), sub, FeatOn(f), f, self, @selector(onFeat:));
 }
@@ -1008,6 +1190,11 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     ]);
     UIView *roomCard = Card(@"房间视觉", @[
         [self swRow:FeatGift],
+        [self swRow:FeatKeyword],
+        [self swRow:FeatBarrage],
+        ButtonRow(@"设置屏蔽关键词…", self, @selector(onEditKeywords)),
+        ButtonRow(@"弹幕字号：默认 / 22 / 26 / 30", self, @selector(onBarrageFont)),
+        ButtonRow(@"弹幕颜色：默认 / 白 / 黄 / 青 / 粉", self, @selector(onBarrageColor)),
     ]);
     UIView *globalCard = Card(@"全局", @[
         [self swRow:FeatBadge],
@@ -1017,6 +1204,7 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     ]);
     UIView *opsCard = Card(@"维护", @[
         ButtonRow(@"重新安装全部 hook", self, @selector(onRescan)),
+        ButtonRow(@"探测类名（定位界面用）", self, @selector(onProbe)),
         ButtonRow(@"全部关闭（急停）", self, @selector(onAllOff)),
         ButtonRow(@"清空崩溃日志", self, @selector(onClearCrash)),
         ButtonRow(@"复制完整日志", self, @selector(onCopy)),
@@ -1181,6 +1369,96 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+- (void)onEditKeywords {
+    NSArray *cur = gKeywords ?: @[];
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:@"屏蔽关键词"
+                         message:@"用逗号分隔，含这些词的文本在本地显示为空"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = [cur componentsJoinedByString:@","];
+        tf.placeholder = @"加微信,刷屏,代练";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) ws = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *a) {
+        NSString *t = ac.textFields.firstObject.text ?: @"";
+        NSArray *raw = [t componentsSeparatedByCharactersInSet:
+                        [NSCharacterSet characterSetWithCharactersInString:@",，;；\n "]];
+        NSMutableArray *m = [NSMutableArray array];
+        for (NSString *s in raw) {
+            NSString *x = [s stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (x.length) [m addObject:x];
+        }
+        SaveKeywords(m);
+        TLog(ChKeyword, @"词表更新为 %lu 个：%@", (unsigned long)m.count,
+             [m componentsJoinedByString:@" / "]);
+        [ws onRefresh];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)onBarrageFont {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    NSArray *seq = @[@0, @22, @26, @30];
+    NSInteger v = [u integerForKey:@"ttvc_barr_font"];
+    NSUInteger idx = [seq indexOfObject:@(v)];
+    if (idx == NSNotFound) idx = 0;
+    v = [seq[(idx + 1) % seq.count] integerValue];
+    [u setInteger:v forKey:@"ttvc_barr_font"];
+    [u synchronize];
+    TLog(ChBarrage, @"弹幕字号 → %@", v > 0 ? [NSString stringWithFormat:@"%ld", (long)v] : @"默认");
+    [self onRefresh];
+}
+
+- (void)onBarrageColor {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    NSInteger v = [u integerForKey:@"ttvc_barr_color"];
+    v = (v + 1) % 5;
+    [u setInteger:v forKey:@"ttvc_barr_color"];
+    [u synchronize];
+    NSArray *names = @[@"默认", @"白", @"黄", @"青", @"粉"];
+    TLog(ChBarrage, @"弹幕颜色 → %@", names[v]);
+    [self onRefresh];
+}
+
+- (void)onProbe {
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:@"探测类名"
+                         message:@"输入关键词，例如 Profile / Personal / Praise / Enter。结果写进「日志 → 安装」"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Profile";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) ws = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"开始探测" style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *a) {
+        NSString *kw = [ac.textFields.firstObject.text
+                        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!kw.length) return;
+        TLog(ChScan, @"开始探测「%@」…", kw);
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            (void)ProbeClasses(kw);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!ws) return;
+                _filter = ChScan;
+                [_seg setSelectedSegmentIndex:1];
+                _pageFunc.hidden = YES;
+                _pageLog.hidden = NO;
+                [ws updateChips];
+                [ws refreshLogText];
+            });
+        });
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
 - (void)onRescan {
     gHookOK = gHookMiss = 0;
     for (int i = 0; i < FeatCount; i++) gFeatHook[i] = 0;
@@ -1281,7 +1559,7 @@ static UIWindow *TopWindow(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 13;
+static const NSInteger kBuildNo = 14;
 
 __attribute__((constructor)) static void TTVInit(void) {
     @autoreleasepool {
