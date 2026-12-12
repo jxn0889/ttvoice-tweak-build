@@ -3913,7 +3913,7 @@ static void HidePanel(void);
         ButtonRow(@"修改红钻数量…", self, @selector(onWalletEditDiamond)),
         ButtonRow(@"+10,000 伪T豆 / +1,000 红钻（本地加）", self, @selector(onWalletTopUp)),
         ButtonRow(@"清零本地余额", self, @selector(onWalletClear)),
-    ]));
+    ])];
 
     [stack addArrangedSubview:Card(@"本地送礼", @[
         RowLabel([NSString stringWithFormat:@"已选：%@   单价 %@ T豆   ×%ld",
@@ -3923,7 +3923,7 @@ static void HidePanel(void);
         ButtonRow(@"选择礼物…", self, @selector(onWalletPickGift)),
         ButtonRow(@"修改连击数量…", self, @selector(onWalletEditCount)),
         ButtonRow(@"送出（扣伪T豆 + 播本地特效）", self, @selector(onWalletSend)),
-    ]));
+    ])];
 
     [stack addArrangedSubview:Card(@"贵族特权 · 伪T豆购买", @[
         RowLabel(WalletRankLine(), 13, UIFontWeightMedium, [UIColor labelColor]),
@@ -3931,7 +3931,7 @@ static void HidePanel(void);
         ButtonRow(@"购买 / 升级爵位…", self, @selector(onWalletBuyRank)),
         ButtonRow(@"重设贵族值", self, @selector(onWalletResetRankValue)),
         ButtonRow(@"重设剩余天数…", self, @selector(onWalletResetRankDays)),
-    ]));
+    ])];
 
     [stack addArrangedSubview:Card(@"神秘人特权 · 伪T豆购买", @[
         RowLabel(WalletMysteryLine(), 13, UIFontWeightMedium, [UIColor labelColor]),
@@ -3939,7 +3939,7 @@ static void HidePanel(void);
         ButtonRow(@"购买 7 天（3,000 T豆）", self, @selector(onWalletMystery7)),
         ButtonRow(@"购买 30 天（10,000 T豆）", self, @selector(onWalletMystery30)),
         ButtonRow(@"关闭神秘人身份", self, @selector(onWalletMysteryOff)),
-    ]));
+    ])];
 
     [stack addArrangedSubview:Card(@"本地进房 · 真实主页缓存", @[
         RowLabel(WalletGuestStat(), 12.5, UIFontWeightRegular, [UIColor secondaryLabelColor]),
@@ -3948,14 +3948,14 @@ static void HidePanel(void);
         ButtonRow(@"再放 10 个进来", self, @selector(onWalletGuestStart)),
         ButtonRow(@"停止进房", self, @selector(onWalletGuestStop)),
         ButtonRow(@"清空观众缓存", self, @selector(onWalletGuestClear)),
-    ]));
+    ])];
 
     [stack addArrangedSubview:Card(@"房间 HUD", @[
         [self walletHint:@"房间右下角一个小胶囊：余额 + 在线人数。点开就能抱上麦、给管理员、闭麦、开麦，状态只在本机。插件面板本身：长按屏幕 0.75 秒。"],
         SwitchRow(@"显示房间 HUD", @"不碰服务器，只改本机显示", WalletHudVisible(), 9301,
                   self, @selector(onWalletSwitch:)),
         ButtonRow(@"刷新 HUD", self, @selector(onWalletRefreshHud)),
-    ]));
+    ])];
 }
 
 - (void)onWalletEditCoin {
