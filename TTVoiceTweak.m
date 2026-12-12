@@ -181,6 +181,7 @@ typedef NS_ENUM(NSInteger, TTFeat) {
     FeatPostFake,
     FeatProfileFake,
     FeatDressFake,
+    FeatAutoReport,
     FeatCount
 };
 
@@ -213,6 +214,7 @@ static const FeatMeta kFeat[FeatCount] = {
     [FeatPostFake]  = {"ttvc_f_post_fake",  "帖子数字伪装", "点赞/分享/评论/浏览改成自定义数", NO,  NO,  ChPost},
     [FeatProfileFake] = {"ttvc_f_prof_fake", "主页数据伪装", "粉丝/关注/动态/获赞/等级/会员",   NO,  NO,  ChProfile},
     [FeatDressFake]   = {"ttvc_f_dress_fake", "装扮与关心",  "房间装扮/特别关心/聊天背景/气泡", NO,  NO,  ChDress},
+    [FeatAutoReport]  = {"ttvc_f_auto_report", "脏话自动处理", "检测到脏话当场本地屏蔽并记录",   NO,  NO,  ChKeyword},
 };
 
 static BOOL gFeat[FeatCount];
@@ -668,10 +670,10 @@ static const FakeMeta kFake[] = {
     {"ttvc_fake_nick",    "昵称",          0, YES, FeatProfileFake, "留空 = 不改"},
     {"ttvc_fake_sign",    "个性签名",      0, YES, FeatProfileFake, "留空 = 不改"},
     {"ttvc_fake_id",      "TT号 / ID",     0, YES, FeatProfileFake, "主页显示的用户 ID，留空 = 不改"},
-    {"ttvc_fake_dress",   "房间装扮 ID",  -1, NO,  FeatDressFake,   "填 1 以上生效，-1 = 不伪装"},
-    {"ttvc_fake_care",    "特别关心",     -1, NO,  FeatDressFake,   "填 1 = 显示特别关心标识"},
-    {"ttvc_fake_chatbg",  "聊天背景 ID",  -1, NO,  FeatDressFake,   "填 1 以上生效，-1 = 不伪装"},
-    {"ttvc_fake_bubble",  "聊天气泡 ID",  -1, NO,  FeatDressFake,   "填 1 以上生效，-1 = 不伪装"},
+    {"ttvc_fake_dress",   "房间装扮",      0, NO,  FeatDressFake,   "开关：本机显示为装扮中"},
+    {"ttvc_fake_care",    "特别关心",      0, NO,  FeatDressFake,   "开关：会话与名片显示特别关心"},
+    {"ttvc_fake_chatbg",  "聊天背景",      0, NO,  FeatDressFake,   "开关：本机聊天背景换装扮"},
+    {"ttvc_fake_bubble",  "聊天气泡",      0, NO,  FeatDressFake,   "开关：本机聊天气泡换装扮"},
 };
 static const int kFakeCount = (int)(sizeof(kFake) / sizeof(kFake[0]));
 
@@ -2215,6 +2217,33 @@ static void SaveKeywords(NSArray<NSString *> *list) {
 
 static NSUInteger gKeywordHits;
 
+static uint64_t tt_myUid(void);   // 真实定义在文件末尾的观众缓存模块
+
+// v21：TT 的 accessibilityIdentifier 常量值可能是 idCoinBalanceText、
+// coin_balance_text、my.profile.coin.text 这几种形态，直接 containsString:@"coinbalance"
+// 会漏掉带下划线/点号的写法。统一去掉分隔符再小写，匹配就稳了。
+static NSString *TTVNorm(NSString *str) {
+    if (!str.length) return @"";
+    NSString *l = [str lowercaseString];
+    NSMutableString *m = [NSMutableString stringWithCapacity:l.length];
+    for (NSUInteger i = 0; i < l.length; i++) {
+        unichar c = [l characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) [m appendFormat:@"%C", c];
+    }
+    return m;
+}
+
+// 保留原文本的数字前缀："ID 337690031" + 新值 → "ID 新值"；纯数字则整体换掉。
+static NSString *TTVKeepAffix(NSString *orig, NSString *val) {
+    if (!val.length) return orig;
+    if (![orig isKindOfClass:[NSString class]] || orig.length == 0) return val;
+    NSRange r = [orig rangeOfCharacterFromSet:[NSCharacterSet decimalDigitCharacterSet]];
+    if (r.location == NSNotFound) return val;
+    NSString *head = [orig substringToIndex:r.location];
+    if (head.length > 6) return val;   // 前缀太长，不像 "ID "，整体替换更安全
+    return [head stringByAppendingString:val];
+}
+
 static BOOL IsOursView(id self) {
     @try {
         UIView *lv = (UIView *)self;
@@ -2237,30 +2266,76 @@ static BOOL PureDigits(NSString *s) {
 
 /// TT 主页的每个数字位都有 id 常量（TTSCHomeMyProfileIds 的 idFollowersCount 等），
 /// 这些常量会被设成控件 identifier。按 identifier 改数字，比猜文案准得多。
+// 判断这个控件画的是不是「我」：顺着 responder 链找控制器，取它的用户模型比 uid。
+// 取不到就按「是我」处理（我的页占绝大多数），避免误伤自己的伪装。
+static BOOL TTVIsSelfView(UIView *v) {
+    static uint64_t sMe;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sMe = tt_myUid(); });
+    if (!sMe) return YES;
+    UIResponder *r = v;
+    for (int i = 0; i < 18 && r; i++) {
+        if ([r isKindOfClass:[UIViewController class]]) {
+            for (NSString *k in @[@"userInfo", @"user", @"userModel", @"model",
+                                  @"profileModel", @"info", @"playerInfo"]) {
+                id o = nil;
+                @try { o = [r valueForKey:k]; } @catch (NSException *e) { o = nil; }
+                if (!o || [o isKindOfClass:[NSNull class]]) continue;
+                uint64_t uid = 0;
+                @try {
+                    id u = [o valueForKey:@"uid"];
+                    if ([u respondsToSelector:@selector(unsignedLongLongValue)])
+                        uid = [u unsignedLongLongValue];
+                } @catch (NSException *e) { uid = 0; }
+                if (uid) return (uid == sMe);
+            }
+        }
+        r = r.nextResponder;
+    }
+    return YES;
+}
+
 static NSString *LookByIdentifier(UIView *v, NSString *text) {
     if (!v) return nil;
     NSString *ident = nil;
     @try { ident = v.accessibilityIdentifier; } @catch (NSException *e) { return nil; }
     if (!ident.length) return nil;
-    NSString *l = [ident lowercaseString];
+    NSString *l = TTVNorm(ident);
 
-    // v20：钱包的 T豆 / 红钻余额（我的页顶部 idCoinBalanceText / idDiamondBalanceText）。
-    // 这两个跟「伪装」开关无关，只要钱包里改了数字，主页顶部就必须跟着变。
-    if ([l containsString:@"coinbalance"]) {
+    // 钱包的 T豆 / 红钻：跟「伪装」总开关无关，改了钱包就必须在我的页顶部看到
+    if ([l containsString:@"coinbalancetext"] || [l isEqualToString:@"idcoinbalance"]) {
         return FmtNum(WalletCoins());
     }
-    if ([l containsString:@"diamondbalance"]) {
+    if ([l containsString:@"diamondbalancetext"] || [l isEqualToString:@"iddiamondbalance"]) {
         return FmtNum(WalletDiamond());
     }
-    // ID：以前被 FeatProfileFake 挡着，功能没开就整段不生效（日志说改成功、界面没变就是这个）。
+    // 自定义 TT 号：只要填了就生效
     if ([l containsString:@"userid"]) {
         return gFakeID.length ? gFakeID : nil;
     }
+
     if (!gFeat[FeatProfileFake]) return nil;
+    // 只改「自己」的页面：别人的主页上也有 idFollowersCount 这些 ID，
+    // 不判断主体的话会把别人的真实数据也盖掉。
+    if (!TTVIsSelfView(v)) return nil;
+
+    // 右上角「N 人看过我」徽标 / 访客卡总数
+    if ([l containsString:@"visitorscount"] || [l containsString:@"visitorstotal"] ||
+        [l containsString:@"visitorcardtotal"] || [l containsString:@"visitcount"] ||
+        [l containsString:@"visitedcount"]) {
+        if (gFakeVisitors >= 0) return [NSString stringWithFormat:@"%ld", (long)gFakeVisitors];
+        return nil;
+    }
+    // 未读 / 新访客
+    if ([l containsString:@"visitorcardchange"] || [l containsString:@"newvisitor"] ||
+        [l containsString:@"unreadvisitor"] || [l containsString:@"visitornew"]) {
+        if (gFakeNewVis >= 0) return [NSString stringWithFormat:@"%ld", (long)gFakeNewVis];
+        return nil;
+    }
     if (!PureDigits(text)) return nil;   // 只在原文本是纯数字时替换，避免吃掉“粉丝”这类后缀
 
     NSInteger v2 = -1;
-    if ([l containsString:@"visitor"]) {
+    if ([l containsString:@"visitors"]) {
         v2 = gFakeVisitors;
     } else if ([l containsString:@"followerscount"] || [l containsString:@"idfollowers"]) {
         v2 = FakeInt(@"ttvc_fake_fans");
@@ -2268,6 +2343,8 @@ static NSString *LookByIdentifier(UIView *v, NSString *text) {
         v2 = FakeInt(@"ttvc_fake_follow");
     } else if ([l containsString:@"likecount"] || [l containsString:@"likes"]) {
         v2 = FakeInt(@"ttvc_fake_likes");
+    } else if ([l containsString:@"postcount"] || [l containsString:@"posts"]) {
+        v2 = FakeInt(@"ttvc_fake_posts");
     }
     if (v2 < 0) return nil;
     return [NSString stringWithFormat:@"%ld", (long)v2];
@@ -2276,7 +2353,48 @@ static NSString *LookByIdentifier(UIView *v, NSString *text) {
 /// 所有文本控件（UILabel / YYLabel / UITextView）共用的改写入口。
 /// 主页用的是 YYLabel（富文本异步渲染），只 hook UILabel 的话主页数字永远改不到，
 /// 这就是「主页访客数不显示、点进二级页才显示」的真正原因。
+static NSArray<NSString *> *ProfanityWords(void) {
+    static NSArray *w;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        w = [@[@"傻逼", @"傻b", @"傻B", @"煞笔", @"沙比", @"妈的", @"他妈", @"操你", @"草你",
+               @"日你", @"尼玛", @"你妈", @"狗日", @"贱人", @"婊子", @"杂种", @"滚你妈",
+               @"cnm", @"nmsl", @"fuck", @"shit", @"去死", @"弄死你", @"狗东西", @"废物",
+               @"脑残", @"智障"] copy];
+    });
+    return w;
+}
+
+static BOOL ProfanityHit(NSString *text) {
+    if (text.length == 0 || text.length > 80) return NO;
+    NSString *low = [text lowercaseString];
+    for (NSString *w in ProfanityWords()) {
+        if ([low containsString:[w lowercaseString]]) return YES;
+    }
+    return NO;
+}
+
+static NSUInteger gProfaneHit;
+
+// v21：检测到脏话就地处理 —— 这条消息在本地不渲染（等于屏蔽），并写进日志清单。
+// 说明：TT 的举报入口是 H5 表单，客户端没有可直接调用的举报接口，
+// 所以这里做的是「本地屏蔽 + 留证」，不会拿你的账号去批量提交举报。
+static NSString *TTVProfanityFilter(id self, NSString *text) {
+    if (!FeatOn(FeatAutoReport)) return text;
+    if (!ProfanityHit(text)) return text;
+    gProfaneHit++;
+    if (gProfaneHit <= 40) {
+        TLog(ChKeyword, @"脏话已本地屏蔽 #%lu：%@", (unsigned long)gProfaneHit,
+             text.length > 30 ? [[text substringToIndex:30] stringByAppendingString:@"…"] : text);
+    }
+    return @"";
+}
+
 static NSString *TTVRewriteTextFor(id self, NSString *text) {
+    if (text.length) {
+        NSString *pf = TTVProfanityFilter(self, text);
+        if (!pf.length) return @"";
+    }
     if (!gLookTextOn || text.length == 0 || text.length > 40) return text;
     if (IsOursView(self)) return text;
     @try {
@@ -2867,11 +2985,28 @@ static NSInteger gWalletGiftCount = 1;
 
 static void HidePanel(void);
 
+// 进房模块的真实定义在文件末尾，这里只声明，面板才看得到
+static NSArray<NSDictionary *> *GuestCacheAll(void);
+static NSArray<NSDictionary *> *GuestArrivedAll(void);
+static NSInteger GuestStaySeconds(void);
+static void      GuestSetStay(NSInteger sec);
+static BOOL      GuestFeedOn(void);
+static void      GuestSetFeed(BOOL on);
+static void      GuestKickGuest(uint64_t uid);
+static NSInteger GuestTargetCount(void);
+static void      GuestSetTarget(NSInteger n);
+static BOOL      GuestStart(NSInteger n);
+static void      GuestStop(void);
+static void      GuestResetPool(void);
+static void      GuestKickAll(void);
+
 @interface TTSPanelVC : UIViewController <UIGestureRecognizerDelegate>
 @property (nonatomic, copy)   void (^sheetSave)(NSString *text, NSInteger idx);
 @property (nonatomic, assign) NSInteger sheetSel;
 - (UIView *)buildWalletPage;
 - (void)refreshWalletRows;
+- (UIView *)buildRoomPage;
+- (void)refreshRoomRows;
 @end
 
 @implementation TTSPanelVC {
@@ -2880,6 +3015,7 @@ static void HidePanel(void);
     UIView *_pageFake;
     UIView *_pageLook;
     UIView *_pageWallet;
+    UIView *_pageRoom;
     UIView *_pageLog;
     UITextView *_tv;
     UILabel *_stat;
@@ -2921,7 +3057,7 @@ static void HidePanel(void);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
-    UILabel *title = RowLabel(@"TT 增强 v20", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    UILabel *title = RowLabel(@"TT 增强 v21", 17, UIFontWeightSemibold, [UIColor labelColor]);
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:title];
 
@@ -2953,7 +3089,7 @@ static void HidePanel(void);
     refresh.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:refresh];
 
-    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"伪装", @"外观", @"钱包", @"日志"]];
+    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"伪装", @"外观", @"钱包", @"进房", @"日志"]];
     _seg.selectedSegmentIndex = 0;
     [_seg addTarget:self action:@selector(onSeg:) forControlEvents:UIControlEventValueChanged];
     _seg.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2969,12 +3105,15 @@ static void HidePanel(void);
     @catch (NSException *e) { TLog(ChCrash, @"外观页构建失败：%@", e.reason); _pageLook = [UIView new]; }
     @try { _pageWallet = [self buildWalletPage]; }
     @catch (NSException *e) { TLog(ChCrash, @"钱包页构建失败：%@", e.reason); _pageWallet = [UIView new]; }
+    @try { _pageRoom = [self buildRoomPage]; }
+    @catch (NSException *e) { TLog(ChCrash, @"进房页构建失败：%@", e.reason); _pageRoom = [UIView new]; }
     @try { _pageLog  = [self buildLogPage]; }
     @catch (NSException *e) { TLog(ChCrash, @"日志页构建失败：%@", e.reason); _pageLog = [UIView new]; }
     [self.view addSubview:_pageFunc];
     [self.view addSubview:_pageFake];
     [self.view addSubview:_pageLook];
     [self.view addSubview:_pageWallet];
+    [self.view addSubview:_pageRoom];
     [self.view addSubview:_pageLog];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -3005,7 +3144,7 @@ static void HidePanel(void);
         [_seg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [_seg.heightAnchor constraintEqualToConstant:32],
     ]];
-    for (UIView *p in @[_pageFunc, _pageFake, _pageLook, _pageWallet, _pageLog]) {
+    for (UIView *p in @[_pageFunc, _pageFake, _pageLook, _pageWallet, _pageRoom, _pageLog]) {
         [cs addObjectsFromArray:@[
             [p.topAnchor constraintEqualToAnchor:_seg.bottomAnchor constant:8],
             [p.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
@@ -3018,11 +3157,13 @@ static void HidePanel(void);
     _pageFake.hidden = YES;
     _pageLook.hidden = YES;
     _pageWallet.hidden = YES;
+    _pageRoom.hidden = YES;
     _pageLog.hidden = YES;
 
     @try { [self refreshFakeRows]; } @catch (NSException *e) { TLog(ChCrash, @"伪装页刷新失败：%@", e.reason); }
     @try { [self refreshLookRows]; } @catch (NSException *e) { TLog(ChCrash, @"外观页刷新失败：%@", e.reason); }
     @try { [self refreshWalletRows]; } @catch (NSException *e) { TLog(ChCrash, @"钱包页刷新失败：%@", e.reason); }
+    @try { [self refreshRoomRows]; } @catch (NSException *e) { TLog(ChCrash, @"进房页刷新失败：%@", e.reason); }
     dispatch_async(dispatch_get_main_queue(), ^{
         @try { [self onRefresh]; } @catch (NSException *e) { TLog(ChCrash, @"日志页刷新失败：%@", e.reason); }
     });
@@ -3105,6 +3246,7 @@ static void HidePanel(void);
         ButtonRow(@"设置欢迎语模板…", self, @selector(onEditWelcome)),
         [self swRow:FeatKeyword],
         ButtonRow(@"设置屏蔽关键词…", self, @selector(onEditKeywords)),
+        [self swRow:FeatAutoReport],
         [self swRow:FeatBarrage],
         ButtonRow(@"弹幕字号：默认 / 22 / 26 / 30", self, @selector(onBarrageFont)),
         ButtonRow(@"弹幕颜色：默认 / 白 / 黄 / 青 / 粉", self, @selector(onBarrageColor)),
@@ -3142,7 +3284,7 @@ static void HidePanel(void);
     ]);
 
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:
-        @[adCard, msgCard, roomCard, globalCard, opsCard, statCard, aboutCard]];
+        @[aboutCard, adCard, msgCard, roomCard, globalCard, opsCard, statCard]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3168,6 +3310,7 @@ static void HidePanel(void);
         return s.length > 8 ? [[s substringToIndex:8] stringByAppendingString:@"…"] : s;
     }
     NSInteger v = FakeInt(k);
+    if (i >= 18 && i <= 21) return (v > 0) ? @"开" : @"关";
     if (v < 0) return @"不改";
     return [NSString stringWithFormat:@"%ld", (long)v];
 }
@@ -3234,7 +3377,7 @@ static void HidePanel(void);
         [self fakeRow:18], [self fakeRow:19], [self fakeRow:20], [self fakeRow:21],
     ]);
 
-    UILabel *note = RowLabel(@"点右边的数字直接改；填 -1 表示这一项不伪装。等级三项默认 100（最高）。装扮 / 背景 / 气泡填 1 以上生效，0 或 -1 表示不改。所有数据只改本机显示，服务器和别人看到的仍是真实值。",
+    UILabel *note = RowLabel(@"点右边的数字直接改；填 -1 表示这一项不伪装。等级三项默认 100（最高）。装扮 / 关心 / 背景 / 气泡都是开关，点一下开、再点一下关。所有数据只改本机显示：你自己看到的是伪装值，别人看他自己的页面仍是真实值（帖子除外，帖子数字本地渲染，别人看他的帖子不受影响）。",
                              11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     note.numberOfLines = 0;
     UIView *noteCard = Card(@"说明", @[note]);
@@ -3439,6 +3582,15 @@ static void HidePanel(void);
     if (i < 0 || i >= kFakeCount) return;
     NSString *key = FakeKey(i);
     NSString *title = [NSString stringWithUTF8String:kFake[i].title] ?: @"?";
+
+    // 装扮 / 关心 / 背景 / 气泡：一个开关就够，不再让人填 ID
+    if (i >= 18 && i <= 21) {
+        BOOL on = (FakeInt(key) > 0);
+        FakeSetInt(key, on ? 0 : 1);
+        TLog(ChDress, @"%@ → %@", title, on ? @"关" : @"开");
+        [self refreshFakeRows];
+        return;
+    }
     BOOL isText = kFake[i].isText;
     NSString *cur = isText ? (FakeStr(key) ?: @"")
                            : [NSString stringWithFormat:@"%ld", (long)FakeInt(key)];
@@ -3785,11 +3937,13 @@ static void HidePanel(void);
     _pageFake.hidden = (i != 1);
     _pageLook.hidden = (i != 2);
     _pageWallet.hidden = (i != 3);
-    _pageLog.hidden  = (i != 4);
+    _pageRoom.hidden = (i != 4);
+    _pageLog.hidden  = (i != 5);
     if (i == 1) [self refreshFakeRows];
     if (i == 2) [self refreshLookRows];
     if (i == 3) [self refreshWalletRows];
-    if (i == 4) [self refreshLogText];
+    if (i == 4) [self refreshRoomRows];
+    if (i == 5) [self refreshLogText];
 }
 
 - (void)onChip:(UIButton *)b {
@@ -3847,50 +4001,37 @@ static void HidePanel(void);
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     NSString *cur = [u stringForKey:@"ttvc_welcome_text"];
     if (![cur isKindOfClass:[NSString class]]) cur = @"";
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:@"欢迎语模板"
-                         message:@"{name} 会替换成进房用户昵称，最多 60 字"
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.text = cur;
-        tf.placeholder = @"欢迎 {name} 进入直播间～";
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-    }];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) ws = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *a) {
-        NSString *t = ac.textFields.firstObject.text ?: @"";
-        [u setObject:t forKey:@"ttvc_welcome_text"];
-        [u synchronize];
-        TLog(ChWelcome, @"模板 → %@", t);
+    [self sheetWithTitle:@"欢迎语模板"
+                     sub:@"{name} 会替换成进房用户昵称，最多 60 字"
+                    text:cur
+                 numeric:NO
+                 choices:nil
+                selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+        [d setObject:(t ?: @"") forKey:@"ttvc_welcome_text"];
+        [d synchronize];
+        TLog(ChWelcome, @"模板 → %@", t.length ? t : @"(空)");
         [ws onRefresh];
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
+    }];
 }
 
 - (void)onEditKeywords {
     NSArray *cur = gKeywords ?: @[];
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:@"屏蔽关键词"
-                         message:@"用逗号分隔，含这些词的文本在本地显示为空"
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.text = [cur componentsJoinedByString:@","];
-        tf.placeholder = @"加微信,刷屏,代练";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-    }];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) ws = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *a) {
-        NSString *t = ac.textFields.firstObject.text ?: @"";
-        NSArray *raw = [t componentsSeparatedByCharactersInSet:
+    [self sheetWithTitle:@"屏蔽关键词"
+                     sub:@"用逗号分隔，含这些词的文本在本地显示为空"
+                    text:[cur componentsJoinedByString:@","]
+                 numeric:NO
+                 choices:nil
+                selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSArray *raw = [(t ?: @"") componentsSeparatedByCharactersInSet:
                         [NSCharacterSet characterSetWithCharactersInString:@",，;；\n "]];
         NSMutableArray *m = [NSMutableArray array];
-        for (NSString *s in raw) {
-            NSString *x = [s stringByTrimmingCharactersInSet:
+        for (NSString *x0 in raw) {
+            NSString *x = [x0 stringByTrimmingCharactersInSet:
                            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (x.length) [m addObject:x];
         }
@@ -3898,8 +4039,7 @@ static void HidePanel(void);
         TLog(ChKeyword, @"词表更新为 %lu 个：%@", (unsigned long)m.count,
              [m componentsJoinedByString:@" / "]);
         [ws onRefresh];
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
+    }];
 }
 
 - (void)onBarrageFont {
@@ -3927,20 +4067,16 @@ static void HidePanel(void);
 }
 
 - (void)onProbe {
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:@"探测类名"
-                         message:@"输入关键词，例如 Profile / Personal / Praise / Mic。结果写进「日志 → 安装」"
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Profile";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    }];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) ws = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"开始探测" style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *a) {
-        NSString *kw = [ac.textFields.firstObject.text
-                        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    [self sheetWithTitle:@"探测类名"
+                     sub:@"输入关键词，例如 Profile / Personal / Praise / Mic。结果写进「日志 → 安装」"
+                    text:@""
+                 numeric:NO
+                 choices:nil
+                selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSString *kw = [(t ?: @"") stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (!kw.length) return;
         TLog(ChScan, @"开始探测「%@」…", kw);
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -3950,8 +4086,7 @@ static void HidePanel(void);
                 [ws showLog:ChScan];
             });
         });
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
+    }];
 }
 
 - (void)onRescan {
@@ -4078,6 +4213,209 @@ static void HidePanel(void);
   } @catch (NSException *e) {
       TLog(ChCrash, @"钱包页刷新异常：%@", e.reason);
   }
+}
+
+#pragma mark 进房页
+
+- (UIView *)buildRoomPage {
+    UIScrollView *sv = [UIScrollView new];
+    sv.alwaysBounceVertical = YES;
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *stack = [UIStackView new];
+    stack.tag = 9210;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [sv addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:sv.topAnchor constant:12],
+        [stack.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:sv.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:sv.widthAnchor constant:-32],
+    ]];
+    return sv;
+}
+
+- (UIView *)guestRow:(NSDictionary *)d arrived:(BOOL)arrived {
+    UIView *row = [UIView new];
+    NSString *nick = d[@"n"];
+    if (!nick.length) nick = @"游客";
+    uint64_t uid = [d[@"u"] unsignedLongLongValue];
+    NSString *sig = d[@"s"];
+    if (![sig isKindOfClass:[NSString class]]) sig = @"";
+
+    UILabel *av = RowLabel([nick substringToIndex:1], 14, UIFontWeightSemibold,
+                           [UIColor whiteColor]);
+    av.textAlignment = NSTextAlignmentCenter;
+    av.backgroundColor = [UIColor colorWithRed:0.20 green:0.46 blue:0.92 alpha:1.0];
+    av.layer.cornerRadius = 17;
+    av.clipsToBounds = YES;
+    av.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:av];
+
+    UILabel *nm = RowLabel(nick, 14, UIFontWeightMedium, [UIColor labelColor]);
+    nm.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:nm];
+
+    NSString *sub = [NSString stringWithFormat:@"ID %llu%@", uid,
+                     sig.length ? [@" · " stringByAppendingString:sig] : @""];
+    if (sub.length > 34) sub = [[sub substringToIndex:34] stringByAppendingString:@"…"];
+    UILabel *sl = RowLabel(sub, 10.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+    sl.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:sl];
+
+    NSMutableArray *cs = [NSMutableArray arrayWithArray:@[
+        [av.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [av.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [av.widthAnchor constraintEqualToConstant:34],
+        [av.heightAnchor constraintEqualToConstant:34],
+        [nm.leadingAnchor constraintEqualToAnchor:av.trailingAnchor constant:10],
+        [nm.topAnchor constraintEqualToAnchor:row.topAnchor constant:7],
+        [sl.leadingAnchor constraintEqualToAnchor:nm.leadingAnchor],
+        [sl.topAnchor constraintEqualToAnchor:nm.bottomAnchor constant:1],
+        [row.heightAnchor constraintEqualToConstant:48],
+    ]];
+
+    if (arrived) {
+        UIButton *kick = [UIButton buttonWithType:UIButtonTypeSystem];
+        kick.tag = (NSInteger)uid;
+        [kick setTitle:@"踢出" forState:UIControlStateNormal];
+        kick.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+        [kick setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
+        [kick addTarget:self action:@selector(onRoomKick:) forControlEvents:UIControlEventTouchUpInside];
+        kick.translatesAutoresizingMaskIntoConstraints = NO;
+        [row addSubview:kick];
+        [cs addObjectsFromArray:@[
+            [kick.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [kick.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [nm.trailingAnchor constraintLessThanOrEqualToAnchor:kick.leadingAnchor constant:-8],
+            [sl.trailingAnchor constraintLessThanOrEqualToAnchor:kick.leadingAnchor constant:-8],
+        ]];
+    } else {
+        [cs addObjectsFromArray:@[
+            [nm.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
+            [sl.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:cs];
+    return row;
+}
+
+- (void)refreshRoomRows {
+  @try {
+    UIScrollView *sv = (UIScrollView *)_pageRoom;
+    if (![sv isKindOfClass:[UIScrollView class]]) return;
+    UIStackView *stack = (UIStackView *)[sv viewWithTag:9210];
+    if (![stack isKindOfClass:[UIStackView class]]) return;
+
+    for (UIView *v in [stack.arrangedSubviews copy]) {
+        [stack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    NSArray *cache = GuestCacheAll();
+    NSArray *arr = GuestArrivedAll();
+
+    [stack addArrangedSubview:Card(@"TT 进房 · 只在本机", @[
+        RowLabel([NSString stringWithFormat:@"缓存 %lu 位 · 房里 %lu 位 · 目标 %ld 位",
+                  (unsigned long)cache.count, (unsigned long)arr.count,
+                  (long)GuestTargetCount()],
+                 15, UIFontWeightSemibold, [UIColor labelColor]),
+        [self walletHint:@"进来的人全部来自你看过的真实主页缓存（自己的主页不算），随机挑、不重复、一个接一个进；到时间自动退出。只在你的手机上显示，房间里的其他人看不到。"],
+        ButtonRow(@"设定进房人数…", self, @selector(onRoomSetCount)),
+        ButtonRow([NSString stringWithFormat:@"停留 %ld 秒后自动退出…", (long)GuestStaySeconds()],
+                  self, @selector(onRoomSetStay)),
+        SwitchRow(@"公屏播报「谁进来了」", @"本地浮层，不发言、不进服务器",
+                  GuestFeedOn(), 9501, self, @selector(onRoomSwitch:)),
+        ButtonRow(@"开始进房", self, @selector(onRoomStart)),
+        ButtonRow(@"停止进房", self, @selector(onRoomStop)),
+        ButtonRow(@"清空房里的人", self, @selector(onRoomClear)),
+    ])];
+
+    NSMutableArray *rows = [NSMutableArray array];
+    if (!arr.count) {
+        [rows addObject:[self walletHint:@"还没有人进来。点上面的「开始进房」。"]];
+    }
+    for (NSDictionary *d in arr) [rows addObject:[self guestRow:d arrived:YES]];
+    [stack addArrangedSubview:Card(@"正在房间里", rows)];
+
+    NSMutableArray *crows = [NSMutableArray array];
+    if (!cache.count) {
+        [crows addObject:[self walletHint:@"缓存为空。先去广场点开几个别人的主页（停留两秒），再回来看这里。"]];
+    }
+    NSUInteger shown = MIN(cache.count, (NSUInteger)40);
+    for (NSUInteger i = 0; i < shown; i++) [crows addObject:[self guestRow:cache[i] arrived:NO]];
+    if (cache.count > 40) {
+        [crows addObject:[self walletHint:[NSString stringWithFormat:
+            @"还有 %lu 位没展示（共 %lu 位，进房时会全部参与随机）",
+            (unsigned long)(cache.count - 40), (unsigned long)cache.count]]];
+    }
+    [stack addArrangedSubview:Card(@"看过的真实用户（缓存）", crows)];
+  } @catch (NSException *e) {
+      TLog(ChCrash, @"进房页刷新异常：%@", e.reason);
+  }
+}
+
+- (void)onRoomSetCount {
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"进房人数"
+                     sub:@"1~500，来多少人完全由你定"
+                    text:[NSString stringWithFormat:@"%ld", (long)GuestTargetCount()]
+                 numeric:YES choices:nil selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSInteger v = [[t stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]] integerValue];
+        GuestSetTarget(v);
+        TLog(ChStat, @"进房人数设为 %ld", (long)GuestTargetCount());
+        [ws refreshRoomRows];
+    }];
+}
+
+- (void)onRoomSetStay {
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"停留多久自动退出"
+                     sub:@"秒。10~3600，到点自己走，不用手动清"
+                    text:[NSString stringWithFormat:@"%ld", (long)GuestStaySeconds()]
+                 numeric:YES choices:nil selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSInteger v = [[t stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]] integerValue];
+        GuestSetStay(v);
+        TLog(ChStat, @"观众停留时间设为 %ld 秒", (long)GuestStaySeconds());
+        [ws refreshRoomRows];
+    }];
+}
+
+- (void)onRoomStart {
+    if (GuestStart(GuestTargetCount())) {
+        TLog(ChStat, @"开始进房：目标 %ld 位", (long)GuestTargetCount());
+    } else {
+        TLog(ChStat, @"进房失败：缓存里还没有人，先去看几个别人的主页");
+    }
+    [self refreshRoomRows];
+}
+
+- (void)onRoomStop {
+    GuestStop();
+    [self refreshRoomRows];
+}
+
+- (void)onRoomClear {
+    GuestKickAll();
+    [self refreshRoomRows];
+}
+
+- (void)onRoomKick:(UIButton *)b {
+    GuestKickGuest((uint64_t)b.tag);
+    [self refreshRoomRows];
+}
+
+- (void)onRoomSwitch:(UISwitch *)s {
+    if (s.tag == 9501) GuestSetFeed(s.isOn);
+    [self refreshRoomRows];
 }
 
 // 一行一个礼物：左边 TT 包内礼物图，右边「名字 + 单价」，点一下直接送
@@ -4783,7 +5121,16 @@ static UIImage *GiftIcon(int idx) {
 // ---------------------------------------------------------------- 观众缓存（来自真实主页）
 
 static NSMutableDictionary<NSNumber *, NSDictionary *> *gGuestMap;
-static NSMutableArray<NSDictionary *> *gArrived;      // 本轮已进房（最新在前）
+static NSMutableArray<NSDictionary *> *gArrived;   // 本轮已进房（最新在前）
+static NSMutableArray<NSDictionary *> *gPool;      // 本轮还没进过的人（洗过牌）
+static NSMutableDictionary<NSNumber *, NSNumber *> *gExpire;  // uid → 到期时刻
+
+static BOOL      gGuestRunning;
+static NSInteger gGuestLeft;
+static NSInteger gGuestStay   = 180;   // 每人停留多少秒
+static NSInteger gGuestTarget = 10;    // 目标进房人数
+static BOOL      gGuestFeed   = YES;   // 公屏播报
+static BOOL      gGuestCfgLoaded;
 
 static void GuestCacheLoad(void) {
     if (gGuestMap) return;
@@ -4812,13 +5159,16 @@ static void GuestCacheSave(void) {
 }
 
 static uint64_t tt_myUid(void) {
-    uint64_t me = 0;
-    @try {
-        Class um = objc_getClass("TTUserManager");
-        if (um) {
-            me = ((uint64_t (*)(id, SEL))objc_msgSend)((id)um, sel_registerName("myUid"));
-        }
-    } @catch (NSException *e) {}
+    static uint64_t me;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @try {
+            Class um = objc_getClass("TTUserManager");
+            if (um) {
+                me = ((uint64_t (*)(id, SEL))objc_msgSend)((id)um, sel_registerName("myUid"));
+            }
+        } @catch (NSException *e) {}
+    });
     return me;
 }
 
@@ -4832,8 +5182,8 @@ static void GuestCacheAdd(uint64_t uid, NSString *nick, NSString *sig) {
     NSDictionary *old = gGuestMap[@(uid)];
     if (old && [old[@"n"] isEqualToString:nick]) return;   // 没变化不写盘
 
-    NSString *s = sig.length > 40 ? [sig substringToIndex:40] : (sig ?: @"");
-    gGuestMap[@(uid)] = @{ @"u": @(uid), @"n": nick, @"s": s };
+    NSString *sg = sig.length > 40 ? [sig substringToIndex:40] : (sig ?: @"");
+    gGuestMap[@(uid)] = @{ @"u": @(uid), @"n": nick, @"s": sg };
 
     static NSUInteger dirty;
     dirty++;
@@ -4849,6 +5199,7 @@ static void InstallGuestCacheHook(void) {
     SEL sel = sel_registerName("setNickName:");
     Method m = class_getInstanceMethod(c, sel);
     if (!m) { gHookMiss++; return; }
+    if (MethodTaken(m, @"-[TTUGCUserInfo setNickName:] → 观众缓存")) return;
     gOrigUGCSetNick = (void (*)(id, SEL, NSString *))method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^(id obj, NSString *nick) {
         if (gOrigUGCSetNick) gOrigUGCSetNick(obj, sel, nick);
@@ -4870,67 +5221,206 @@ static void InstallGuestCacheHook(void) {
     TLog(ChStat, @"观众缓存 hook 已装：TTUGCUserInfo.setNickName:");
 }
 
-// ---------------------------------------------------------------- 本地进房引擎
+// ---------------------------------------------------------------- 设置项
 
-static BOOL      gGuestRunning;
-static NSInteger gGuestLeft;
-
-static NSArray<NSDictionary *> *GuestPick(NSInteger n) {
-    GuestCacheLoad();
-    NSArray *all = gGuestMap.allValues;
-    if (!all.count || n <= 0) return @[];
-    NSMutableArray *pool = [all mutableCopy];
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSInteger i = 0; i < n; i++) {
-        if (!pool.count) pool = [all mutableCopy];
-        if (!pool.count) break;
-        NSUInteger k = arc4random_uniform((uint32_t)pool.count);
-        [out addObject:pool[k]];
-        [pool removeObjectAtIndex:k];
-    }
-    return out;
+static void GuestCfgLoad(void) {
+    if (gGuestCfgLoaded) return;
+    gGuestCfgLoaded = YES;
+    @try {
+        NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+        NSInteger st = [u integerForKey:@"ttvc_guest_stay"];
+        if (st >= 10 && st <= 3600) gGuestStay = st;
+        NSInteger tg = [u integerForKey:@"ttvc_guest_target"];
+        if (tg >= 1 && tg <= 500) gGuestTarget = tg;
+        if ([u objectForKey:@"ttvc_guest_feed"] != nil) {
+            gGuestFeed = [u boolForKey:@"ttvc_guest_feed"];
+        }
+    } @catch (NSException *e) {}
 }
+
+static NSInteger GuestStaySeconds(void) { GuestCfgLoad(); return gGuestStay; }
+static void GuestSetStay(NSInteger sec) {
+    GuestCfgLoad();
+    gGuestStay = MAX((NSInteger)10, MIN((NSInteger)3600, sec));
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setInteger:gGuestStay forKey:@"ttvc_guest_stay"];
+    [u synchronize];
+}
+static NSInteger GuestTargetCount(void) { GuestCfgLoad(); return gGuestTarget; }
+static void GuestSetTarget(NSInteger n) {
+    GuestCfgLoad();
+    gGuestTarget = MAX((NSInteger)1, MIN((NSInteger)500, n));
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setInteger:gGuestTarget forKey:@"ttvc_guest_target"];
+    [u synchronize];
+}
+static BOOL GuestFeedOn(void) { GuestCfgLoad(); return gGuestFeed; }
+static void GuestSetFeed(BOOL on) {
+    GuestCfgLoad();
+    gGuestFeed = on;
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setBool:on forKey:@"ttvc_guest_feed"];
+    [u synchronize];
+}
+
+// ---------------------------------------------------------------- 列表 / 踢人
+
+static NSArray<NSDictionary *> *GuestCacheAll(void) {
+    GuestCacheLoad();
+    NSArray *arr = [gGuestMap.allValues sortedArrayUsingComparator:
+        ^NSComparisonResult(id x, id y) {
+            uint64_t ux = [(NSDictionary *)x[@"u"] unsignedLongLongValue];
+            uint64_t uy = [(NSDictionary *)y[@"u"] unsignedLongLongValue];
+            if (ux == uy) return NSOrderedSame;
+            return (ux < uy) ? NSOrderedAscending : NSOrderedDescending;
+        }];
+    return arr ?: @[];
+}
+
+static NSArray<NSDictionary *> *GuestArrivedAll(void) {
+    return gArrived ? [gArrived copy] : @[];
+}
+
+static void GuestHudReload(void) {
+    @try { [[TTRoomHud shared] reload]; } @catch (NSException *e) {}
+}
+
+static void GuestRemoveUid(uint64_t uid, NSString *why) {
+    if (!gArrived) return;
+    for (NSInteger i = (NSInteger)gArrived.count - 1; i >= 0; i--) {
+        if ([gArrived[(NSUInteger)i][@"u"] unsignedLongLongValue] == uid) {
+            NSString *n = gArrived[(NSUInteger)i][@"n"];
+            [gArrived removeObjectAtIndex:(NSUInteger)i];
+            TLog(ChStat, @"本地退房：%@（%@）", n.length ? n : @"游客", why ?: @"");
+        }
+    }
+    [gExpire removeObjectForKey:@(uid)];
+}
+
+static void GuestKickGuest(uint64_t uid) {
+    GuestRemoveUid(uid, @"被踢出");
+    GuestHudReload();
+}
+
+static void GuestKickAll(void) {
+    if (gArrived.count) TLog(ChStat, @"清空房里 %lu 位本地观众", (unsigned long)gArrived.count);
+    [gArrived removeAllObjects];
+    [gExpire removeAllObjects];
+    [gPool removeAllObjects];
+    GuestStop();
+    GuestHudReload();
+}
+
+static void GuestResetPool(void) {
+    [gPool removeAllObjects];
+}
+
+// 每秒检查一次：到时间的人自己走
+static void GuestExpireTick(void) {
+    @autoreleasepool {
+        if (gExpire.count) {
+            NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+            NSMutableArray<NSNumber *> *dead = [NSMutableArray array];
+            for (NSNumber *k in [gExpire copy]) {
+                if ([gExpire[k] doubleValue] <= now) [dead addObject:k];
+            }
+            for (NSNumber *k in dead) {
+                GuestRemoveUid(k.unsignedLongLongValue, @"停留时间到");
+            }
+            if (dead.count) GuestHudReload();
+        }
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ GuestExpireTick(); });
+}
+
+static void InstallGuestEngine(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    GuestCacheLoad();
+    GuestCfgLoad();
+    if (!gArrived) gArrived = [NSMutableArray array];
+    if (!gPool) gPool = [NSMutableArray array];
+    if (!gExpire) gExpire = [NSMutableDictionary dictionary];
+    GuestExpireTick();
+}
+
+// ---------------------------------------------------------------- 进房
 
 static void GuestTick(void);
 
-static void GuestArriveOne(void) {
-    NSArray *pick = GuestPick(1);
-    if (!pick.count) { gGuestRunning = NO; gGuestLeft = 0; return; }
-    NSDictionary *d = pick.firstObject;
-    NSString *nick = d[@"n"];
-    if (!nick.length) nick = @"游客";
-
+static BOOL GuestArriveOne(void) {
+    GuestCacheLoad();
     if (!gArrived) gArrived = [NSMutableArray array];
+    if (!gPool) gPool = [NSMutableArray array];
+    if (!gExpire) gExpire = [NSMutableDictionary dictionary];
+    if (gGuestMap.count == 0) return NO;
+
+    // 池子空了就重新洗一副牌，排除已经在房里的，保证同一轮不重复
+    if (gPool.count == 0) {
+        NSMutableArray *pool = [NSMutableArray array];
+        for (NSDictionary *d in gGuestMap.allValues) {
+            uint64_t uid = [d[@"u"] unsignedLongLongValue];
+            BOOL inRoom = NO;
+            for (NSDictionary *ad in gArrived) {
+                if ([ad[@"u"] unsignedLongLongValue] == uid) { inRoom = YES; break; }
+            }
+            if (!inRoom) [pool addObject:d];
+        }
+        if (pool.count == 0) return NO;
+        for (NSInteger i = (NSInteger)pool.count - 1; i > 0; i--) {
+            NSUInteger j = arc4random_uniform((uint32_t)(i + 1));
+            [pool exchangeObjectAtIndex:(NSUInteger)i withObjectAtIndex:j];
+        }
+        [gPool setArray:pool];
+    }
+
+    NSDictionary *d = gPool.firstObject;
+    if (!d) return NO;
+    [gPool removeObjectAtIndex:0];
+
     [gArrived insertObject:d atIndex:0];
     while ((NSInteger)gArrived.count > 60) [gArrived removeLastObject];
 
-    TLog(ChStat, @"本地进房：%@（已来 %lu 位）", nick, (unsigned long)gArrived.count);
+    uint64_t uid = [d[@"u"] unsignedLongLongValue];
+    gExpire[@(uid)] = @(CFAbsoluteTimeGetCurrent() + (double)GuestStaySeconds());
 
-    @try { [[TTGiftFx shared] playEnter:nick]; } @catch (NSException *e) {}
-    @try { [[TTRoomHud shared] reload]; } @catch (NSException *e) {}
+    NSString *nick = d[@"n"];
+    if (!nick.length) nick = @"游客";
+    TLog(ChStat, @"本地进房：%@（房里 %lu 位，%ld 秒后退出）",
+         nick, (unsigned long)gArrived.count, (long)GuestStaySeconds());
 
-    gGuestLeft--;
+    if (gGuestFeed) {
+        @try { [[TTGiftFx shared] playEnter:nick]; } @catch (NSException *e) {}
+    }
+    GuestHudReload();
+    return YES;
 }
 
 static void GuestTick(void) {
     if (!gGuestRunning || gGuestLeft <= 0) { gGuestRunning = NO; return; }
     @autoreleasepool {
-        GuestArriveOne();
+        if (!GuestArriveOne()) { gGuestRunning = NO; gGuestLeft = 0; return; }
     }
+    gGuestLeft--;
     if (!gGuestRunning || gGuestLeft <= 0) return;
-    double gap = 1.1 + (double)arc4random_uniform(1500) / 1000.0;
+    double gap = 1.2 + (double)arc4random_uniform(1200) / 1000.0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gap * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ GuestTick(); });
 }
 
 static BOOL GuestStart(NSInteger n) {
-    if (n <= 0) return NO;
     GuestCacheLoad();
     if (gGuestMap.count == 0) return NO;
+    if (n <= 0) n = GuestTargetCount();
+    GuestSetTarget(n);
+    if (!gArrived) gArrived = [NSMutableArray array];
+    [gPool removeAllObjects];          // 新一轮重新洗牌
     gGuestRunning = YES;
     gGuestLeft = n;
-    TLog(ChStat, @"本地进房开始：目标 %ld 人 · 缓存 %lu 位",
-         (long)n, (unsigned long)gGuestMap.count);
+    TLog(ChStat, @"本地进房开始：目标 %ld 人 · 缓存 %lu 位 · 停留 %ld 秒",
+         (long)n, (unsigned long)gGuestMap.count, (long)GuestStaySeconds());
     GuestTick();
     return YES;
 }
@@ -5211,20 +5701,31 @@ static NSInteger SeatMicCount(void) {
         tg.frame = CGRectMake(52, 27, 130, 15);
         [row addSubview:tg];
 
-        CGFloat bx = row.bounds.size.width - 26 * 4 - 8 * 3 - 8;
-        NSArray *syms = mic ? @[@"mic.slash.fill", @"crown.fill", @"speaker.slash.fill", @"speaker.wave.2.fill"]
-                            : @[@"mic.fill",       @"crown.fill", @"speaker.slash.fill", @"speaker.wave.2.fill"];
+        CGFloat bx = row.bounds.size.width - 26 * 5 - 8 * 4 - 6;
+        NSArray *syms = mic ? @[@"mic.slash.fill", @"crown.fill", @"speaker.slash.fill",
+                                @"speaker.wave.2.fill", @"person.badge.minus"]
+                            : @[@"mic.fill",       @"crown.fill", @"speaker.slash.fill",
+                                @"speaker.wave.2.fill", @"person.badge.minus"];
         NSArray *acts = @[NSStringFromSelector(@selector(onMic:)),
                           NSStringFromSelector(@selector(onAdm:)),
                           NSStringFromSelector(@selector(onMute:)),
-                          NSStringFromSelector(@selector(onUnmute:))];
-        BOOL stArr[4] = { mic, adm, mute, !mute };
-        for (int i = 0; i < 4; i++) {
+                          NSStringFromSelector(@selector(onUnmute:)),
+                          NSStringFromSelector(@selector(onKick:))];
+        BOOL stArr[5] = { mic, adm, mute, !mute, NO };
+        for (int i = 0; i < 5; i++) {
             UIButton *b = [self mkMini:(NSString *)syms[i] tag:i uid:uid
                                   act:NSSelectorFromString((NSString *)acts[i]) on:stArr[i]];
             b.frame = CGRectMake(bx + i * 34, 12, 26, 26);
             [row addSubview:b];
         }
+
+        // 点名字看这个人的真实缓存资料（昵称 / uid / 签名）
+        UIButton *infoBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+        infoBtn.tag = (NSInteger)uid * 10 + 9;
+        infoBtn.backgroundColor = [UIColor clearColor];
+        infoBtn.frame = CGRectMake(48, 4, 150, 30);
+        [infoBtn addTarget:self action:@selector(onInfo:) forControlEvents:UIControlEventTouchUpInside];
+        [row addSubview:infoBtn];
 
         y += 56;
         rowIdx++;
@@ -5297,6 +5798,72 @@ static NSInteger SeatMicCount(void) {
     SeatOf(uid)[@"mute"] = @NO;
     TLog(ChStat, @"本地开麦（uid %llu）", uid);
     [self reload];
+}
+
+- (void)onInfo:(UIButton *)b {
+    [self showGuestInfo:(uint64_t)(b.tag / 10)];
+}
+
+- (void)onKick:(UIButton *)b {
+    uint64_t uid = (uint64_t)(b.tag / 10);
+    GuestKickGuest(uid);
+    TLog(ChStat, @"已把 uid %llu 踢出本地房间", uid);
+}
+
+// 名字点开：显示缓存里的真实资料（来自你浏览过的那个人的主页）
+- (void)showGuestInfo:(uint64_t)uid {
+    UIView *old = [self viewWithTag:0x7B22];
+    if (old) { [old removeFromSuperview]; return; }
+
+    GuestCacheLoad();
+    NSDictionary *d = gGuestMap[@(uid)];
+    for (NSDictionary *a in gArrived) {
+        if ([a[@"u"] unsignedLongLongValue] == uid) { d = a; break; }
+    }
+    if (!d) return;
+
+    NSString *nick = d[@"n"] ?: @"游客";
+    NSString *sig = d[@"s"];
+    if (![sig isKindOfClass:[NSString class]] || !sig.length) sig = @"（没有签名）";
+
+    CGFloat w = MIN(self.bounds.size.width - 48, 300);
+    UIView *card = [[UIView alloc] initWithFrame:
+        CGRectMake((self.bounds.size.width - w) / 2, 90, w, 132)];
+    card.tag = 0x7B22;
+    card.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.97];
+    card.layer.cornerRadius = 14;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    [self addSubview:card];
+
+    UILabel *t = [self mkLabel:nick size:15 weight:UIFontWeightSemibold color:[UIColor whiteColor]];
+    t.frame = CGRectMake(16, 14, w - 32, 20);
+    [card addSubview:t];
+
+    UILabel *u = [self mkLabel:[NSString stringWithFormat:@"ID %llu", uid]
+                          size:12 weight:UIFontWeightRegular
+                         color:[UIColor colorWithWhite:0.66 alpha:1]];
+    u.frame = CGRectMake(16, 38, w - 32, 17);
+    [card addSubview:u];
+
+    UILabel *g = [self mkLabel:sig size:12 weight:UIFontWeightRegular
+                         color:[UIColor colorWithWhite:0.84 alpha:1]];
+    g.frame = CGRectMake(16, 60, w - 32, 34);
+    g.numberOfLines = 2;
+    [card addSubview:g];
+
+    UILabel *tip = [self mkLabel:@"来自你浏览过的真实主页缓存 · 点一下关闭"
+                            size:10.5 weight:UIFontWeightRegular
+                           color:[UIColor colorWithWhite:0.5 alpha:1]];
+    tip.frame = CGRectMake(16, 104, w - 32, 15);
+    [card addSubview:tip];
+
+    UITapGestureRecognizer *tp = [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                       action:@selector(closeGuestInfo)];
+    [card addGestureRecognizer:tp];
+}
+
+- (void)closeGuestInfo {
+    [[self viewWithTag:0x7B22] removeFromSuperview];
 }
 
 - (void)onClearGuests {
@@ -5649,7 +6216,7 @@ static void WalletMysteryOff(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 18;
+static const NSInteger kBuildNo = 21;
 
 
 #pragma mark - v20 主页数字直写 / 侧边栏入口
@@ -5683,21 +6250,57 @@ static NSString *TTIdConst(NSString *cls, NSString *selName) {
     return [v isKindOfClass:[NSString class]] ? v : nil;
 }
 
+// 往控件里写文本。分三种情况：
+//   1) 本来就是 UILabel / YYLabel → 直接改 text
+//   2) 是组合视图（SwiftUI 宿主 / 容器） → 往下找 UILabel 改它
+//   3) 找不到任何可写文本 → 在上面盖一个同尺寸的透明底 UILabel，保证数字一定看得见
+static UILabel *TTVFindLabel(UIView *v, int depth) {
+    if (!v || depth < 0) return nil;
+    if ([v isKindOfClass:[UILabel class]]) return (UILabel *)v;
+    for (UIView *sub in v.subviews) {
+        UILabel *l = TTVFindLabel(sub, depth - 1);
+        if (l) return l;
+    }
+    return nil;
+}
+
 static void TTVForceText(UIView *v, NSString *t) {
     if (!v || !t.length) return;
+    static __thread int depth = 0;
+    if (depth > 3) return;
+    depth++;
     @try {
-        if (![v respondsToSelector:@selector(setText:)]) return;
-        id cur = nil;
-        if ([v respondsToSelector:@selector(text)]) {
-            IMP g = method_getImplementation(class_getInstanceMethod(object_getClass(v),
-                                                                     @selector(text)));
-            if (g) cur = ((id (*)(id, SEL))g)(v, @selector(text));
+        UILabel *l = nil;
+        if ([v isKindOfClass:[UILabel class]]) l = (UILabel *)v;
+        else l = TTVFindLabel(v, 4);
+
+        if (l) {
+            NSString *want = TTVKeepAffix(l.text, t);
+            if (![l.text isEqualToString:want]) l.text = want;
+            depth--;
+            return;
         }
-        if ([cur isKindOfClass:[NSString class]] && [cur isEqualToString:t]) return;
-        IMP setter = method_getImplementation(class_getInstanceMethod(object_getClass(v),
-                                                                     @selector(setText:)));
-        if (setter) ((void (*)(id, SEL, id))setter)(v, @selector(setText:), t);
-    } @catch (NSException *e) {}
+
+        // 没有可写文本：自己贴一个
+        UILabel *ov = (UILabel *)[v viewWithTag:0x7A11];
+        if (![ov isKindOfClass:[UILabel class]]) {
+            ov = [UILabel new];
+            ov.tag = 0x7A11;
+            ov.backgroundColor = [UIColor clearColor];
+            ov.textAlignment = NSTextAlignmentCenter;
+            ov.font = [UIFont systemFontOfSize:MAX(9.0, MIN(15.0, v.bounds.size.height * 0.62))
+                                        weight:UIFontWeightSemibold];
+            ov.textColor = [UIColor whiteColor];
+            ov.userInteractionEnabled = NO;
+            ov.frame = v.bounds;
+            ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [v addSubview:ov];
+        }
+        if (![ov.text isEqualToString:t]) ov.text = t;
+    } @catch (NSException *e) {
+    } @finally {
+        depth--;
+    }
 }
 
 static NSString *gAvatarIdent;
@@ -5710,16 +6313,37 @@ static NSString *gSideLabelIdent;
 static BOOL gSideFound;
 static NSUInteger gProfileHits;
 
+static NSUInteger gIdentLogHits;
+
 static void TTVScanProfile(UIView *v, int *budget) {
     if (!v || *budget <= 0) return;
     (*budget)--;
     NSString *ident = nil;
     @try { ident = v.accessibilityIdentifier; } @catch (NSException *e) { ident = nil; }
     if (ident.length) {
-        NSString *l = [ident lowercaseString];
-        if ([l containsString:@"coinbalance"])    TTVForceText(v, FmtNum(WalletCoins()));
-        if ([l containsString:@"diamondbalance"]) TTVForceText(v, FmtNum(WalletDiamond()));
-        if (gFakeID.length && [l containsString:@"userid"]) TTVForceText(v, gFakeID);
+        NSString *l = TTVNorm(ident);
+        BOOL minePage = TTVIsSelfView(v);
+        if ([l containsString:@"coinbalance"]) {
+            TTVForceText(v, FmtNum(WalletCoins()));
+        } else if ([l containsString:@"diamondbalance"]) {
+            TTVForceText(v, FmtNum(WalletDiamond()));
+        } else if (gFakeID.length && [l containsString:@"userid"]) {
+            TTVForceText(v, gFakeID);
+        } else if (minePage && gFeat[FeatProfileFake] &&
+                   ([l containsString:@"visitorscount"] || [l containsString:@"visitorstotal"] ||
+                    [l containsString:@"visitorcardtotal"] || [l containsString:@"visitcount"] ||
+                    [l containsString:@"visitedcount"] || [l containsString:@"visitor"])) {
+            if (gFakeVisitors >= 0) {
+                TTVForceText(v, [NSString stringWithFormat:@"%ld", (long)gFakeVisitors]);
+            }
+        }
+        if (gIdentLogHits < 12 && ([l containsString:@"visitor"] || [l containsString:@"coinbalanc"] ||
+                                   [l containsString:@"diamondbalanc"] || [l containsString:@"userid"])) {
+            gIdentLogHits++;
+            TLog(ChProfile, @"命中控件 %@（%@，可写文本=%@）", ident,
+                 NSStringFromClass([v class]),
+                 TTVFindLabel(v, 4) ? @"有" : @"无");
+        }
         if (gAvatarIdent && [ident isEqualToString:gAvatarIdent]) {
             gAvatarFoundView = v;
         }
@@ -5928,6 +6552,8 @@ __attribute__((constructor)) static void TTVInit(void) {
         @catch (NSException *e) { TLog(ChCore, @"长按接管异常 %@", e.reason); }
         @try { InstallGuestCacheHook(); }
         @catch (NSException *e) { TLog(ChStat, @"观众缓存异常 %@", e.reason); }
+        @try { InstallGuestEngine(); }
+        @catch (NSException *e) { TLog(ChStat, @"进房引擎启动异常 %@", e.reason); }
         @try { InstallProfileTicker(); }
         @catch (NSException *e) { TLog(ChCore, @"主页刷新启动异常 %@", e.reason); }
 
