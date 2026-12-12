@@ -5796,14 +5796,18 @@ static void TTVUpdateAvatarBadge(UIView *avatar) {
 
 static void TTVInstallSideEntry(void) {
     gAvatarIdent    = TTIdConst(@"TTSCHomeMyProfileIds", @"idAvatar");
-    gAvatarBadgeOn  = [[NSUserDefaults standardUserDefaults] boolForKey:@"ttvc_look_avbadge"];
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    // 第一次安装默认开着：头像旁的会员 / 贵族官方标识直接可见，不想要可以关。
+    gAvatarBadgeOn  = ([ud objectForKey:@"ttvc_look_avbadge"] == nil)
+                      ? YES : [ud boolForKey:@"ttvc_look_avbadge"];
     gSideIdent      = TTIdConst(@"TTSCHomeMySidebarIds", @"idActivityCenterEntry");
     gSideLabelIdent = TTIdConst(@"TTSCHomeMySidebarIds", @"idActivityCenterLabel");
     if (!gSideIdent && !gSideLabelIdent) {
         TLog(ChCore, @"侧边栏 ID 常量没取到，TT插件入口只能用长按");
         return;
     }
-    TLog(ChCore, @"侧边栏锚点：%@ / %@", gSideIdent ?: @"-", gSideLabelIdent ?: @"-");
+    TLog(ChCore, @"侧边栏锚点：%@ / %@ · 头像锚点：%@",
+         gSideIdent ?: @"-", gSideLabelIdent ?: @"-", gAvatarIdent ?: @"-");
 
     UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
     b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
