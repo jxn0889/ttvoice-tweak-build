@@ -1694,6 +1694,80 @@ static void InstallLookHooks(void) {
          gLookChip ? @"开" : @"关");
 }
 
+#pragma mark - 主页对象兜底
+
+// 非会员 / 非贵族的账号，TT 根本不会创建 nobilityInfo、growInfo 对象，
+// 这样主页连“等级”“贵族”这两块都不会渲染 —— 光覆盖 getter 是没用的。
+// 这两个兜底只在原对象为 nil 时构造一个最小可用的，让主页真的显示出等级和贵族入口。
+static id LookMakeNobleInfo(void) {
+    Class ni = objc_getClass("TTNobilityInfo");
+    if (!ni) return nil;
+    @try {
+        id o = [[ni alloc] init];
+        [o setValue:@((unsigned int)gLookNoble) forKey:@"level"];
+        [o setValue:@((unsigned long long)gLookNobleValue) forKey:@"value"];
+        [o setValue:@((unsigned long long)gLookNobleValue) forKey:@"keepValue"];
+        [o setValue:@(YES) forKey:@"visible"];
+        return o;
+    } @catch (NSException *e) { return nil; }
+}
+
+static id LookMakeGrowInfo(void) {
+    Class gi = objc_getClass("TTGrowInfo");
+    if (!gi) return nil;
+    @try {
+        id o = [[gi alloc] init];
+        NSInteger lv = FakeInt(@"ttvc_fake_level");
+        if (lv < 0) lv = 100;
+        [o setValue:@((unsigned int)lv) forKey:@"level"];
+        [o setValue:@((unsigned int)lv) forKey:@"majorLevel"];
+        NSInteger rich = FakeInt(@"ttvc_fake_rich");
+        if (rich < 0) rich = lv;
+        [o setValue:@((unsigned int)rich) forKey:@"richLevel"];
+        NSInteger charm = FakeInt(@"ttvc_fake_charm");
+        if (charm < 0) charm = lv;
+        [o setValue:@((unsigned int)charm) forKey:@"charmLevel"];
+        return o;
+    } @catch (NSException *e) { return nil; }
+}
+
+static void InstallProfileFallback(void) {
+    Class u = objc_getClass("TTUGCUserInfo");
+    if (!u) { gHookMiss++; return; }
+
+    SEL nsel = sel_registerName("nobilityInfo");
+    Method nm = NULL;
+    if (OwnMethod(u, nsel, &nm) && !MethodTaken(nm, @"-[TTUGCUserInfo nobilityInfo] → 贵族兜底")) {
+        IMP orig = method_getImplementation(nm);
+        method_setImplementation(nm, imp_implementationWithBlock(^id(id self) {
+            id v = ((id (*)(id, SEL))orig)(self, nsel);
+            if (v) return v;
+            if (!FeatOn(FeatProfileFake) || gLookNoble <= 0) return nil;
+            static id cached;
+            if (!cached) cached = LookMakeNobleInfo();
+            return cached;
+        }));
+        gHookOK++;
+        gFeatHook[FeatProfileFake]++;
+    }
+
+    SEL gsel = sel_registerName("growInfo");
+    Method gm = NULL;
+    if (OwnMethod(u, gsel, &gm) && !MethodTaken(gm, @"-[TTUGCUserInfo growInfo] → 等级兜底")) {
+        IMP orig = method_getImplementation(gm);
+        method_setImplementation(gm, imp_implementationWithBlock(^id(id self) {
+            id v = ((id (*)(id, SEL))orig)(self, gsel);
+            if (v) return v;
+            if (!FeatOn(FeatProfileFake)) return nil;
+            static id cached;
+            if (!cached) cached = LookMakeGrowInfo();
+            return cached;
+        }));
+        gHookOK++;
+        gFeatHook[FeatProfileFake]++;
+    }
+}
+
 #pragma mark - 进场提示 / 自动欢迎语
 
 static void (*oEnterInput)(id, SEL, id, BOOL);
@@ -2018,6 +2092,43 @@ static BOOL IsOursView(id self) {
     return NO;
 }
 
+static BOOL PureDigits(NSString *s) {
+    if (s.length == 0 || s.length > 12) return NO;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c < '0' || c > '9') return NO;
+    }
+    return YES;
+}
+
+/// TT 主页的每个数字位都有 id 常量（TTSCHomeMyProfileIds 的 idFollowersCount 等），
+/// 这些常量会被设成控件 identifier。按 identifier 改数字，比猜文案准得多。
+static NSString *LookByIdentifier(UIView *v, NSString *text) {
+    if (!gFeat[FeatProfileFake] || !v) return nil;
+    NSString *ident = nil;
+    @try { ident = v.accessibilityIdentifier; } @catch (NSException *e) { return nil; }
+    if (!ident.length) return nil;
+    NSString *l = [ident lowercaseString];
+
+    if ([l containsString:@"userid"]) {
+        return gFakeID.length ? gFakeID : nil;
+    }
+    if (!PureDigits(text)) return nil;   // 只在原文本是纯数字时替换，避免吃掉“粉丝”这类后缀
+
+    NSInteger v2 = -1;
+    if ([l containsString:@"visitor"]) {
+        v2 = gFakeVisitors;
+    } else if ([l containsString:@"followerscount"] || [l containsString:@"idfollowers"]) {
+        v2 = FakeInt(@"ttvc_fake_fans");
+    } else if ([l containsString:@"followingcount"] || [l containsString:@"idfollowing"]) {
+        v2 = FakeInt(@"ttvc_fake_follow");
+    } else if ([l containsString:@"likecount"] || [l containsString:@"likes"]) {
+        v2 = FakeInt(@"ttvc_fake_likes");
+    }
+    if (v2 < 0) return nil;
+    return [NSString stringWithFormat:@"%ld", (long)v2];
+}
+
 /// 所有文本控件（UILabel / YYLabel / UITextView）共用的改写入口。
 /// 主页用的是 YYLabel（富文本异步渲染），只 hook UILabel 的话主页数字永远改不到，
 /// 这就是「主页访客数不显示、点进二级页才显示」的真正原因。
@@ -2025,11 +2136,13 @@ static NSString *TTVRewriteTextFor(id self, NSString *text) {
     if (!gLookTextOn || text.length == 0 || text.length > 40) return text;
     if (IsOursView(self)) return text;
     @try {
-        UIView *lv = (UIView *)self;
-        // 主页 / 个人页的 ID 位：TT 自己给控件设了 accessibilityIdentifier（idUserId 等）
-        if (gFakeID.length && gFeat[FeatProfileFake] && [lv isKindOfClass:[UIView class]]) {
-            NSString *ident = lv.accessibilityIdentifier;
-            if (ident.length && [ident containsString:@"UserId"]) return gFakeID;
+        NSString *byId = LookByIdentifier((UIView *)self, text);
+        if (byId.length) {
+            if (gLookTextHits < 20) {
+                gLookTextHits++;
+                TLog(ChProfile, @"按控件 ID 改数字 %@ → %@", text, byId);
+            }
+            return byId;
         }
     } @catch (NSException *e) {}
     @try {
@@ -2315,6 +2428,7 @@ static void InstallAllHooks(void) {
         @try { InstallRoomAdHooks(); }   @catch (NSException *e) { TLog(ChScan, @"房间广告 hook 异常 %@", e.reason); }
         @try { InstallLookHooks(); }     @catch (NSException *e) { TLog(ChScan, @"外观 hook 异常 %@", e.reason); }
         @try { InstallDressHooks(); }    @catch (NSException *e) { TLog(ChScan, @"装扮 hook 异常 %@", e.reason); }
+        @try { InstallProfileFallback(); } @catch (NSException *e) { TLog(ChScan, @"主页兜底异常 %@", e.reason); }
         @try { InstallKeywordHooks(); }  @catch (NSException *e) { TLog(ChScan, @"关键词 hook 异常 %@", e.reason); }
         @try { InstallBarrageHooks(); }  @catch (NSException *e) { TLog(ChScan, @"弹幕 hook 异常 %@", e.reason); }
         @try { InstallAdHooks(); }       @catch (NSException *e) { TLog(ChScan, @"广告 hook 异常 %@", e.reason); }
