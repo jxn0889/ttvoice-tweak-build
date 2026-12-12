@@ -5859,9 +5859,19 @@ static BOOL TTVIsOurUid(uint64_t uid) {
     return (gOursByUid[@(uid)] != nil);
 }
 
+static BOOL gIsMeHooked;
+
 static void InstallIsMeUidHook(void) {
+    if (gIsMeHooked) return;
     Class um = objc_getClass("TTUserManager");
-    if (!um) return;
+    if (!um) {
+        // TTUserManager 可能还没加载 —— 稍后再试
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @try { InstallIsMeUidHook(); } @catch (NSException *e) {}
+        });
+        return;
+    }
 
     // +isMeUid: (uint32)
     SEL s = sel_registerName("isMeUid:");
@@ -5885,6 +5895,7 @@ static void InstallIsMeUidHook(void) {
             return ((BOOL (*)(id, SEL, uint32_t, uint32_t))orig2)(self_, s2, a, b);
         }));
     }
+    gIsMeHooked = YES;
 }
 
 static void InstallRoomNativeHook(void) {
@@ -6042,8 +6053,9 @@ static void InstallRoomNativeHook(void) {
                     // 「我」这个字是官方写死的；我的真实昵称也可能出现，两个都换
                     NSString *me = tt_myNick();
                     if (me.length) {
-                        [ms replaceOccurrencesOfString:me withString:nick
-                                                 options:0 range:NSMakeRange(0, ms.length)];
+                        NSRange mr = [ms.string rangeOfString:me];
+                        if (mr.location != NSNotFound)
+                            [ms replaceCharactersInRange:mr withString:nick];
                     }
                     NSRange r = [ms.string rangeOfString:@"我"];
                     while (r.location != NSNotFound) {
@@ -6443,12 +6455,12 @@ static void InstallSplashKill(void) {
             IMP dorig = method_getImplementation(dm);
             method_setImplementation(dm, imp_implementationWithBlock(^id(id obj) {
                 id del = ((id (*)(id, SEL))dorig)(obj, dl);
-                if (del && ![gSplashNotified containsObject:(__bridge id)obj]) {
+                if (del && ![gSplashNotified containsObject:obj]) {
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
                                    dispatch_get_main_queue(), ^{
                         @try {
-                            if ([gSplashNotified containsObject:(__bridge id)obj]) return;
-                            [gSplashNotified addObject:(__bridge id)obj];
+                            if ([gSplashNotified containsObject:obj]) return;
+                            [gSplashNotified addObject:obj];
                             // CSJSplashAd 的委托回调名就是这一个
                             for (NSString *fn in @[@"splashAdDidFailToLoadWithError:",
                                                    @"splash:didFailToLoadAdWithError:",
