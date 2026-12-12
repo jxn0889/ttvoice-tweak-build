@@ -1957,7 +1957,7 @@ static void InstallBadgeHooks(void) {
     SEL bsel = sel_registerName("setBadgeNumber:forKey:");
     Method bm = NULL;
     if (bc && OwnMethod(bc, bsel, &bm) && !MethodTaken(bm, @"-[TTBadgeCenter setBadgeNumber:forKey:] → 红点/消息数")) {
-        gOrigBadgeSet = (IMP)method_getImplementation(bm);
+        gOrigBadgeSet = (void (*)(id, SEL, long long, id))method_getImplementation(bm);
         method_setImplementation(bm, (IMP)TTVBadgeSet);
         gHookOK++;
         gFeatHook[FeatBadge]++;
