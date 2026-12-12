@@ -78,6 +78,8 @@ static NSMutableArray<NSString *> *gHang;       // HTTP 请求挂住 >8s
 static NSMutableArray<NSString *> *gAlert;      // 错误弹窗 / toast 文案 + 调用栈
 static NSMutableDictionary<NSString *, NSString *> *gDNS;  // 域名 → 解析结果
 static NSMutableArray<NSString *> *gDialHosts;  // 拨号过的域名（去重，供 DNS 复测）
+static NSMutableArray<NSString *> *gErrKey;     // 报错时用到的本地化 key + 调用栈
+static NSMutableArray<NSString *> *gResp;       // 52tt 接口的响应正文 / 状态码
 static CFAbsoluteTime gT0;
 
 static NSString *TS(void) {
@@ -114,6 +116,8 @@ static void AddTo(NSMutableArray * __strong *arr, NSUInteger cap, NSString *s) {
 static void AddAddr(NSString *s)  { AddTo(&gAddrCfg, 40, s);  Ev(@"地址", @"%@", s); }
 static void AddHang(NSString *s)  { AddTo(&gHang, 20, s);     Ev(@"HTTP", @"%@", s); }
 static void AddAlert(NSString *s) { AddTo(&gAlert, 12, s);    Ev(@"弹窗", @"%@", s); }
+static void AddErrKey(NSString *s) { AddTo(&gErrKey, 12, s); Ev(@"错误文案", @"%@", s); }
+static void AddResp(NSString *s)  { AddTo(&gResp, 24, s);     Ev(@"接口", @"%@", s); }
 
 #pragma mark - 判定
 
@@ -417,6 +421,28 @@ static void ConnLog(NSString *s) {
 
 // ---- 1. GCDAsyncSocket 拨号 ----
 
+// ---- 已知下线地址：快速失败 ----
+//
+//  实测（与你的网络无关，电脑上同样结果）：
+//    lvs.52tt.com      公网 DNS 已 NXDOMAIN
+//    121.36.98.27      全端口 30s 超时
+//    140.143.219.228   全端口 30s 超时
+//  这 3 个地址是写死在包里的兜底池。原来每个地址 × 每个端口要等 30s，
+//  一轮走完要 7 分钟以上，App 根本等不到「去服务端要新地址」那一步。
+//  这里把它们压到 0.5s，让 App 立刻走完死池 → 看它到底会不会要新地址。
+
+static const char *kDeadHosts[] = {"lvs.52tt.com", "121.36.98.27", "140.143.219.228"};
+static NSInteger gFastFailCount = 0;
+
+static BOOL IsKnownDeadHost(NSString *h) {
+    if (!h.length) return NO;
+    const char *c = h.lowercaseString.UTF8String;
+    if (!c) return NO;
+    for (size_t i = 0; i < sizeof(kDeadHosts) / sizeof(kDeadHosts[0]); i++)
+        if (strcmp(c, kDeadHosts[i]) == 0) return YES;
+    return NO;
+}
+
 typedef BOOL (*FnConnTO)(id, SEL, NSString *, uint16_t, double, NSError **);
 typedef BOOL (*FnConn2)(id, SEL, NSString *, uint16_t, NSError **);
 static FnConnTO oConnTO;
@@ -435,9 +461,17 @@ static void NoteDialHost(NSString *host) {
 }
 
 static BOOL HConnTO(id self, SEL _cmd, NSString *host, uint16_t port, double t, NSError **err) {
-    ConnLog([NSString stringWithFormat:@"拨号 %@:%u  timeout=%.1fs", host, (unsigned)port, t]);
+    double useT = t;
+    if (IsKnownDeadHost(host) && gFastFailCount < 80) {
+        useT = 0.5;
+        gFastFailCount++;
+        ConnLog([NSString stringWithFormat:@"拨号 %@:%u  原超时=%.1fs → 强制 0.5s 快速失败（已知下线地址 第 %ld 次）",
+                 host, (unsigned)port, t, (long)gFastFailCount]);
+    } else {
+        ConnLog([NSString stringWithFormat:@"拨号 %@:%u  timeout=%.1fs", host, (unsigned)port, t]);
+    }
     NoteDialHost(host);
-    BOOL ok = oConnTO ? oConnTO(self, _cmd, host, port, t, err) : NO;
+    BOOL ok = oConnTO ? oConnTO(self, _cmd, host, port, useT, err) : NO;
     if (err && *err) ConnLog([NSString stringWithFormat:@"  └ 发起失败: %@",
                               (*err).localizedDescription]);
     else if (!ok) ConnLog(@"  └ 发起失败(无 error)");
@@ -445,7 +479,11 @@ static BOOL HConnTO(id self, SEL _cmd, NSString *host, uint16_t port, double t, 
 }
 
 static BOOL HConnErr(id self, SEL _cmd, NSString *host, uint16_t port, NSError **err) {
-    ConnLog([NSString stringWithFormat:@"拨号 %@:%u", host, (unsigned)port]);
+    if (IsKnownDeadHost(host))
+        ConnLog([NSString stringWithFormat:@"拨号 %@:%u  ← 已知下线地址（本接口无法改超时，仍需等默认超时）",
+                 host, (unsigned)port]);
+    else
+        ConnLog([NSString stringWithFormat:@"拨号 %@:%u", host, (unsigned)port]);
     NoteDialHost(host);
     BOOL ok = oConnErr ? oConnErr(self, _cmd, host, port, err) : NO;
     if (err && *err) ConnLog([NSString stringWithFormat:@"  └ 发起失败: %@",
@@ -873,11 +911,136 @@ static void HookAlertMessages(void) {
     Ev(@"弹窗", @"弹窗/toast 方法 hook 命中 %lu 处", (unsigned long)hit);
 }
 
+#pragma mark - 谁弹的 -100005：本地化 key + 调用栈
+//
+//  -100005 的文案来自 Localizable.strings 的 err_def_network。
+//  不管它最后画成 HUD 还是 alert，取值那一刻一定会过 -[NSBundle localizedStringForKey:value:table:]，
+//  在这里拦截并抓栈，就能知道到底是哪个模块报的错。
+
+typedef NSString *(*FnLocStr)(id, SEL, NSString *, NSString *, NSString *);
+static FnLocStr oLocStr;
+
+static NSString *HLocStr(id self, SEL _cmd, NSString *key, NSString *value, NSString *table) {
+    NSString *r = oLocStr ? oLocStr(self, _cmd, key, value, table) : value;
+    if (key.length && [key rangeOfString:@"err" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        NSArray *st = [NSThread callStackSymbols];
+        NSUInteger n = MIN((NSUInteger)12, st.count);
+        NSString *frames = [[st subarrayWithRange:NSMakeRange(0, n)]
+                            componentsJoinedByString:@"\n      "];
+        AddErrKey([NSString stringWithFormat:@"key=%@  →  “%@”\n      栈:\n      %@",
+                   key, r ?: @"", frames]);
+    }
+    return r;
+}
+
+static void HookLocalizedErrorKeys(void) {
+    if (oLocStr) return;
+    Method m = class_getInstanceMethod([NSBundle class], @selector(localizedStringForKey:value:table:));
+    if (!m) { Ev(@"错误文案", @"未找到 -[NSBundle localizedStringForKey:value:table:]"); return; }
+    oLocStr = (FnLocStr)method_getImplementation(m);
+    method_setImplementation(m, (IMP)HLocStr);
+    Ev(@"错误文案", @"已接管 localizedStringForKey:value:table:（只记 key 含 err 的）");
+}
+
+#pragma mark - 52tt 接口响应正文（补上 delegate 型请求「只有 → 没有 ←」的空白）
+
+static BOOL IsTTHost(NSURL *u) {
+    NSString *h = u.host.lowercaseString;
+    if (!h.length) return NO;
+    return [h hasSuffix:@"52tt.com"] || [h hasSuffix:@"ttyuyin.com"];
+}
+
+static NSString *PreviewData(NSData *d) {
+    if (!d.length) return @"0B";
+    NSString *t = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!t.length) {
+        NSUInteger n = MIN(d.length, (NSUInteger)24);
+        NSMutableString *hx = [NSMutableString string];
+        const unsigned char *b = d.bytes;
+        for (NSUInteger i = 0; i < n; i++) [hx appendFormat:@"%02x", b[i]];
+        return [NSString stringWithFormat:@"<%luB 非明文> %@", (unsigned long)d.length, hx];
+    }
+    if (t.length > 600) t = [[t substringToIndex:600] stringByAppendingString:@"…"];
+    return [NSString stringWithFormat:@"<%luB> %@", (unsigned long)d.length, t];
+}
+
+static NSMutableSet *gRespDone;
+
+static void HookRespClasses(void) {
+    NSArray<NSString *> *sels = @[@"URLSession:dataTask:didReceiveData:",
+                                  @"URLSession:task:didCompleteWithError:"];
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(n + 1));
+    if (!list) return;
+    n = objc_getClassList(list, n);
+    if (!gRespDone) gRespDone = [NSMutableSet set];
+    NSUInteger hit = 0;
+
+    for (int i = 0; i < n; i++) {
+        Class c = list[i];
+        if (class_isMetaClass(c)) continue;
+        for (NSUInteger k = 0; k < sels.count; k++) {
+            SEL sel = NSSelectorFromString(sels[k]);
+            Method m = class_getInstanceMethod(c, sel);
+            if (!m) continue;
+            NSMethodSignature *sig = [c instanceMethodSignatureForSelector:sel];
+            if (!sig || sig.numberOfArguments != 4) continue;
+            if (strcmp(sig.methodReturnType, "v") != 0) continue;
+            BOOL ok = YES;
+            for (NSUInteger a = 2; a < 4; a++)
+                if ([sig getArgumentTypeAtIndex:a][0] != '@') { ok = NO; break; }
+            if (!ok) continue;
+            NSValue *key = [NSValue valueWithPointer:(const void *)m];
+            if ([gRespDone containsObject:key]) continue;   // 继承来的同一 Method 只包一次
+            [gRespDone addObject:key];
+
+            IMP orig = method_getImplementation(m);
+            SEL cs = sel;
+            if (k == 0) {
+                method_setImplementation(m, imp_implementationWithBlock(
+                    ^(id obj, NSURLSession *ses, NSURLSessionDataTask *task, NSData *d) {
+                        @autoreleasepool {
+                            NSURL *u = task.originalRequest.URL;
+                            if (IsTTHost(u)) {
+                                NSHTTPURLResponse *r = (NSHTTPURLResponse *)task.response;
+                                AddResp([NSString stringWithFormat:@"← %@ %ld  %@",
+                                         u.path ?: u.absoluteString,
+                                         (long)r.statusCode, PreviewData(d)]);
+                            }
+                        }
+                        ((void (*)(id, SEL, id, id, id))orig)(obj, cs, ses, task, d);
+                    }));
+            } else {
+                method_setImplementation(m, imp_implementationWithBlock(
+                    ^(id obj, NSURLSession *ses, NSURLSessionTask *task, NSError *e) {
+                        @autoreleasepool {
+                            NSURL *u = task.originalRequest.URL;
+                            if (IsTTHost(u)) {
+                                NSHTTPURLResponse *r = (NSHTTPURLResponse *)task.response;
+                                AddResp([NSString stringWithFormat:@"完成 %@  %ld  收 %luB  发 %luB  错误=%@",
+                                         u.path ?: u.absoluteString,
+                                         (long)r.statusCode,
+                                         (unsigned long)task.countOfBytesReceived,
+                                         (unsigned long)task.countOfBytesSent,
+                                         e.localizedDescription ?: @"无"]);
+                            }
+                        }
+                        ((void (*)(id, SEL, id, id, id))orig)(obj, cs, ses, task, e);
+                    }));
+            }
+            hit++;
+        }
+    }
+    free(list);
+    Ev(@"接口", @"52tt 接口响应 hook 命中 %lu 个方法（%lu 个类已扫描）", (unsigned long)hit, (unsigned long)n);
+}
+
 #pragma mark - 报告
 
 static NSString *KCReport(void) {
     NSMutableString *s = [NSMutableString string];
-    NSArray *ask, *note, *conn, *timeline, *addrCfg, *hang, *alert;
+    NSArray *ask, *note, *conn, *timeline, *addrCfg, *hang, *alert, *errKey, *resp;
     NSDictionary *pb, *tcp, *dns;
     LockInit();
     [gLock lock];
@@ -888,6 +1051,8 @@ static NSString *KCReport(void) {
     addrCfg = [gAddrCfg copy] ?: @[];
     hang = [gHang copy] ?: @[];
     alert = [gAlert copy] ?: @[];
+    errKey = [gErrKey copy] ?: @[];
+    resp = [gResp copy] ?: @[];
     dns = [gDNS copy] ?: @{};
     pb = [gProbe copy] ?: @{};
     tcp = [gTcp copy] ?: @{};
@@ -913,6 +1078,7 @@ static NSString *KCReport(void) {
     else for (NSString *k in pb) [s appendFormat:@"  %@ = %@\n", k, pb[k]];
 
     [s appendString:@"\n【长连接探针 · 登录的真正通道】\n"];
+    [s appendFormat:@"  本次已强制快速失败的下线地址次数 : %ld（上限 80）\n", (long)gFastFailCount];
     if (!conn.count) [s appendString:@"  (暂无。登录走自建 TCP 长连接，点一次登录再刷新)\n"];
     for (NSString *x in conn) [s appendFormat:@"  %@\n", x];
 
@@ -938,6 +1104,14 @@ static NSString *KCReport(void) {
     if (!hang.count) [s appendString:@"  (无)\n"];
     for (NSString *x in hang) [s appendFormat:@"  %@\n", x];
 
+    [s appendString:@"\n【52tt 接口响应 · 补上 delegate 型请求的响应】\n"];
+    if (!resp.count) [s appendString:@"  (暂无 52tt 域名的响应)\n"];
+    for (NSString *x in resp) [s appendFormat:@"  %@\n", x];
+
+    [s appendString:@"\n【-100005 是谁弹的 · 本地化 key + 调用栈】\n"];
+    if (!errKey.count) [s appendString:@"  (暂无。点一次登录失败再刷新)\n"];
+    for (NSString *x in errKey) [s appendFormat:@"  %@\n", x];
+
     [s appendString:@"\n【错误弹窗 / 文案 + 调用栈】\n"];
     if (!alert.count) [s appendString:@"  (暂无。点登录失败后回来刷新)\n"];
     for (NSString *x in alert) [s appendFormat:@"  %@\n", x];
@@ -959,6 +1133,8 @@ static NSString *KCReport(void) {
     [s appendString:@"  · 端口实测「超时/拒绝」而 443 通 → 网关端口被网络阻断，需代理或换网\n"];
     [s appendString:@"  · 地址配置一直为空 + 拨号对象是 lvs.52tt.com / 121.36.98.27 → 下发失败，用的是内置僵尸地址\n"];
     [s appendString:@"  · DNS 里某域名「解析失败」→ 该域名在当前网络根本不存在，拨它必然超时\n"];
+    [s appendString:@"  · 【-100005 是谁弹的】里出现 Login/Passport/Auth 栈帧 → 就是登录模块本地判网络失败\n"];
+    [s appendString:@"  · 【52tt 接口响应】里看到地址/网关字段 → 那就是下发通道，改它就能救\n"];
     return s;
 }
 
@@ -1004,6 +1180,7 @@ __attribute__((constructor)) static void TTVKCInit(void) {
         // 启动路径只做最小动作：不 dlopen、不读文件、不发请求。
         // dlopen Security 推迟到打开面板做自检时（SelfTest 内部会调 ResolveSecItem）。
         @try {
+            HookLocalizedErrorKeys();   // 最先装：登录可能 1 秒内就失败
             InstallGroupNeutralizer();
             Ev(@"启动", @"钥匙串 accessGroup 改写完成，共 %lu 个方法",
                (unsigned long)gHookedClasses);
@@ -1024,6 +1201,7 @@ __attribute__((constructor)) static void TTVKCInit(void) {
                             scanned = YES;
                             ScanSetters();
                             HookAlertMessages();
+                            HookRespClasses();
                         }
                     }
                 });
@@ -1041,7 +1219,7 @@ __attribute__((constructor)) static void TTVKCInit(void) {
             KCLog([NSString stringWithFormat:@"初始化异常 %@", e.reason]);
             Ev(@"启动", @"初始化异常 %@", e.reason);
         }
-        NSLog(@"[TTVKC] 模块已装（v8 全链路日志）");
-        Ev(@"启动", @"模块已装 v8");
+        NSLog(@"[TTVKC] 模块已装（v9 快速失败 + 错误来源 + 接口响应）");
+        Ev(@"启动", @"模块已装 v9");
     }
 }
