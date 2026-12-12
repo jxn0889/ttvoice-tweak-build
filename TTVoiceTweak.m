@@ -5269,8 +5269,8 @@ static NSArray<NSDictionary *> *GuestCacheAll(void) {
     GuestCacheLoad();
     NSArray *arr = [gGuestMap.allValues sortedArrayUsingComparator:
         ^NSComparisonResult(id x, id y) {
-            uint64_t ux = [(NSDictionary *)x[@"u"] unsignedLongLongValue];
-            uint64_t uy = [(NSDictionary *)y[@"u"] unsignedLongLongValue];
+            uint64_t ux = [(NSNumber *)((NSDictionary *)x)[@"u"] unsignedLongLongValue];
+            uint64_t uy = [(NSNumber *)((NSDictionary *)y)[@"u"] unsignedLongLongValue];
             if (ux == uy) return NSOrderedSame;
             return (ux < uy) ? NSOrderedAscending : NSOrderedDescending;
         }];
