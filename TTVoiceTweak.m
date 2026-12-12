@@ -2968,6 +2968,9 @@ static void      WalletResetNobleDays(NSInteger d);
 static NSString *WalletGuestStat(void);
 static BOOL      WalletStartGuests(NSInteger n);
 static void      WalletStopGuests(void);
+static BOOL      IsInVoiceRoom(void);   // v22：进房页与 GuestStart 都要用，先声明
+static NSString *GuestLastError(void);
+
 static void      WalletClearGuests(void);
 static void      WalletClearCache(void);
 static NSInteger WalletGuestCacheCount(void);
@@ -4324,11 +4327,15 @@ static void      GuestKickAll(void);
                   (unsigned long)cache.count, (unsigned long)arr.count,
                   (long)GuestTargetCount()],
                  15, UIFontWeightSemibold, [UIColor labelColor]),
+        RowLabel(IsInVoiceRoom() ? @"已在语音房间 · 可以开始进房"
+                                 : @"当前不在语音房间 · 请先进入一个房间再开始",
+                 12.5, UIFontWeightMedium,
+                 IsInVoiceRoom() ? [UIColor systemGreenColor] : [UIColor systemOrangeColor]),
         [self walletHint:@"进来的人全部来自你看过的真实主页缓存（自己的主页不算），随机挑、不重复、一个接一个进；到时间自动退出。只在你的手机上显示，房间里的其他人看不到。"],
         ButtonRow(@"设定进房人数…", self, @selector(onRoomSetCount)),
         ButtonRow([NSString stringWithFormat:@"停留 %ld 秒后自动退出…", (long)GuestStaySeconds()],
                   self, @selector(onRoomSetStay)),
-        SwitchRow(@"公屏播报「谁进来了」", @"本地浮层，不发言、不进服务器",
+        SwitchRow(@"公屏播报「谁进来了」", @"房间公屏位置逐条播报，可点头像看资料",
                   GuestFeedOn(), 9501, self, @selector(onRoomSwitch:)),
         ButtonRow(@"开始进房", self, @selector(onRoomStart)),
         ButtonRow(@"停止进房", self, @selector(onRoomStop)),
@@ -4393,7 +4400,10 @@ static void      GuestKickAll(void);
     if (GuestStart(GuestTargetCount())) {
         TLog(ChStat, @"开始进房：目标 %ld 位", (long)GuestTargetCount());
     } else {
-        TLog(ChStat, @"进房失败：缓存里还没有人，先去看几个别人的主页");
+        NSString *why = GuestLastError();
+        TLog(ChStat, @"进房失败：%@", why.length ? why : @"未知原因");
+        [self sheetWithTitle:@"还不能开始" sub:(why ?: @"未知原因") text:nil
+                    numeric:NO choices:nil selected:-1 onSave:nil];
     }
     [self refreshRoomRows];
 }
@@ -5172,53 +5182,185 @@ static uint64_t tt_myUid(void) {
     return me;
 }
 
-static void GuestCacheAdd(uint64_t uid, NSString *nick, NSString *sig) {
+// v22：一条缓存记录尽量收全 —— 昵称 / 签名 / 头像地址 / 会员等级 / 贵族等级。
+// 任何一个字段更新过就重写，内容没变则一个字都不动（主页列表滚动会调上 万次 setter）。
+static void GuestCachePut(uint64_t uid, NSString *nick, NSString *sig,
+                          NSString *icon, NSInteger vip, NSInteger noble) {
     if (uid == 0 || nick.length == 0) return;
     GuestCacheLoad();
     // 「自己的主页不算」：跟当前登录 uid 比对，直接丢掉
     uint64_t me = tt_myUid();
     if (me && uid == me) return;
 
+    NSString *sg = sig.length > 46 ? [sig substringToIndex:46] : (sig ?: @"");
+    NSString *ic = nil;
+    if ([icon isKindOfClass:[NSString class]] && icon.length > 8 &&
+        ([icon hasPrefix:@"http://"] || [icon hasPrefix:@"https://"])) {
+        ic = icon;
+    }
+    NSMutableDictionary *d = [@{ @"u": @(uid), @"n": nick, @"s": sg } mutableCopy];
+    if (ic.length)      d[@"a"]  = ic;
+    if (vip > 0)        d[@"v"]  = @(vip);
+    if (noble > 0)      d[@"no"] = @(noble);
+
     NSDictionary *old = gGuestMap[@(uid)];
-    if (old && [old[@"n"] isEqualToString:nick]) return;   // 没变化不写盘
+    if (old && [old isEqualToDictionary:d]) return;
 
-    NSString *sg = sig.length > 40 ? [sig substringToIndex:40] : (sig ?: @"");
-    gGuestMap[@(uid)] = @{ @"u": @(uid), @"n": nick, @"s": sg };
+    // 旧记录里有头像、这次没带（有些页面只回昵称）→ 保留旧的，别把好数据冲掉
+    if (old) {
+        if (!d[@"a"] && old[@"a"])   d[@"a"]  = old[@"a"];
+        if (!d[@"v"] && old[@"v"])   d[@"v"]  = old[@"v"];
+        if (!d[@"no"] && old[@"no"]) d[@"no"] = old[@"no"];
+        if (!sg.length && old[@"s"]) d[@"s"]  = old[@"s"];
+    }
 
-    static NSUInteger dirty;
-    dirty++;
-    if (dirty % 6 == 0) GuestCacheSave();
+    gGuestMap[@(uid)] = d;
+    GuestCacheSave();       // 访问主页是低频动作，直接落盘，切页面立刻能看到
 }
 
-// hook TTUGCUserInfo 的 setNickName:（看别人主页时，TT 会新建这个对象并填字段）
-static void (*gOrigUGCSetNick)(id, SEL, NSString *);
+static void GuestCacheAdd(uint64_t uid, NSString *nick, NSString *sig) {
+    GuestCachePut(uid, nick, sig, nil, 0, 0);
+}
 
-static void InstallGuestCacheHook(void) {
-    Class c = objc_getClass("TTUGCUserInfo");
+// ---------------------------------------------------------------- v22 观众缓存
+// TT 打开别人主页时会建一个用户模型，字段是一个一个 set 进来的，
+// 顺序并不固定：很多机型上先 setNickName: 再 setUid:（旧版只挂昵称那一下，
+// 拿到 uid=0 就整条丢弃 —— 这就是「看了主页却没缓存」的真因）。
+// 现在 uid / 昵称 / 签名 / 头像 / 会员 / 贵族 六个字段全挂，谁先到都能补上。
+
+static NSMutableDictionary<NSString *, NSValue *> *gSetterOrig;
+static NSMutableArray<NSNumber *> *gSawUgc;      // 走一遍日志，确认 hook 真被调到
+
+static void TTVCacheCommit(id obj) {
+    @try {
+        if (!obj) return;
+        NSNumber *un = nil;
+        @try { un = [obj valueForKey:@"uid"]; } @catch (NSException *e) {}
+        if (![un isKindOfClass:[NSNumber class]]) return;
+        unsigned long long uid = un.unsignedLongLongValue;
+        if (uid == 0) return;
+
+        NSString *nick = nil;
+        @try { nick = [obj valueForKey:@"nickName"]; } @catch (NSException *e) {}
+        if (![nick isKindOfClass:[NSString class]] || nick.length == 0) return;
+
+        NSString *sig = nil;
+        @try {
+            id v = [obj valueForKey:@"signature"];
+            if ([v isKindOfClass:[NSString class]]) sig = v;
+        } @catch (NSException *e) {}
+
+        NSString *icon = nil;
+        @try {
+            id v = [obj valueForKey:@"icon"];
+            if ([v isKindOfClass:[NSString class]]) icon = v;
+        } @catch (NSException *e) {}
+        if (!icon.length) {
+            @try {
+                id v = [obj valueForKey:@"faceMD5"];      // 只有 md5 时拼不出可用地址，跳过
+                (void)v;
+            } @catch (NSException *e) {}
+        }
+
+        NSInteger vip = 0;
+        @try {
+            id v = [obj valueForKey:@"vipLevel"];
+            if ([v isKindOfClass:[NSNumber class]]) vip = [v integerValue];
+        } @catch (NSException *e) {}
+
+        NSInteger noble = 0;
+        @try {
+            id v = [obj valueForKeyPath:@"nobilityInfo.level"];
+            if ([v isKindOfClass:[NSNumber class]]) noble = [v integerValue];
+        } @catch (NSException *e) {}
+
+        GuestCachePut((uint64_t)uid, nick, sig, icon, vip, noble);
+    } @catch (NSException *e) {}
+}
+
+// 同一个对象连着 set 好几个字段，只在最后一次落盘：延迟 0.25 秒再读整体。
+static void TTVCacheCommitSoon(id obj) {
+    if (!obj) return;
+    __weak id weakObj = obj;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        id o = weakObj;
+        if (o) TTVCacheCommit(o);
+    });
+}
+
+// setXxx:(对象) 形态的 setter
+static void TTVHookObjSetter(Class c, NSString *selName, NSString *tag,
+                             void (^after)(id obj, id arg)) {
     if (!c) { gHookMiss++; return; }
-    SEL sel = sel_registerName("setNickName:");
+    SEL sel = sel_registerName(selName.UTF8String);
     Method m = class_getInstanceMethod(c, sel);
     if (!m) { gHookMiss++; return; }
-    if (MethodTaken(m, @"-[TTUGCUserInfo setNickName:] → 观众缓存")) return;
-    gOrigUGCSetNick = (void (*)(id, SEL, NSString *))method_getImplementation(m);
-    method_setImplementation(m, imp_implementationWithBlock(^(id obj, NSString *nick) {
-        if (gOrigUGCSetNick) gOrigUGCSetNick(obj, sel, nick);
-        @try {
-            if (!nick.length) return;
-            SEL uidSel = sel_registerName("uid");
-            SEL sigSel = sel_registerName("signature");
-            if (![obj respondsToSelector:uidSel]) return;
-            uint64_t uid = ((uint64_t (*)(id, SEL))objc_msgSend)(obj, uidSel);
-            NSString *sig = nil;
-            if ([obj respondsToSelector:sigSel]) {
-                sig = ((id (*)(id, SEL))objc_msgSend)(obj, sigSel);
-                if (![sig isKindOfClass:[NSString class]]) sig = nil;
-            }
-            GuestCacheAdd(uid, nick, sig);
-        } @catch (NSException *e) {}
+    NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), selName];
+    if (gSetterOrig[key]) return;
+    IMP orig = method_getImplementation(m);
+    gSetterOrig[key] = [NSValue valueWithPointer:orig];
+    NSString *tagCopy = [tag copy];
+    method_setImplementation(m, imp_implementationWithBlock(^(id obj, id arg) {
+        IMP o = gSetterOrig[key].pointerValue;
+        if (o) ((void (*)(id, SEL, id))o)(obj, sel, arg);
+        @try { if (after) after(obj, arg); } @catch (NSException *e) {}
+        (void)tagCopy;
     }));
     gHookOK++;
-    TLog(ChStat, @"观众缓存 hook 已装：TTUGCUserInfo.setNickName:");
+}
+
+// setXxx:(unsigned int) —— uid 就是这种
+static void TTVHookU32Setter(Class c, NSString *selName) {
+    if (!c) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName.UTF8String);
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) { gHookMiss++; return; }
+    NSString *key = [NSString stringWithFormat:@"%@|%@", NSStringFromClass(c), selName];
+    if (gSetterOrig[key]) return;
+    IMP orig = method_getImplementation(m);
+    gSetterOrig[key] = [NSValue valueWithPointer:orig];
+    method_setImplementation(m, imp_implementationWithBlock(^(id obj, uint32_t arg) {
+        IMP o = gSetterOrig[key].pointerValue;
+        if (o) ((void (*)(id, SEL, uint32_t))o)(obj, sel, arg);
+        @try { TTVCacheCommitSoon(obj); } @catch (NSException *e) {}
+    }));
+    gHookOK++;
+}
+
+static void InstallGuestCacheHook(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+
+    if (!gSetterOrig) gSetterOrig = [NSMutableDictionary dictionary];
+    if (!gSawUgc) gSawUgc = [NSMutableArray array];
+
+    // 主页 / 榜单 / 房间资料卡 用的都是这几个模型，能挂的全挂上
+    NSArray *clsNames = @[ @"TTUGCUserInfo", @"TTCardUserInfo", @"TTStarTUserInfo",
+                           @"TTUGCGameUserInfo", @"TTRPCRelatedUserInfo" ];
+    NSArray *objSetters = @[ @"setNickName:", @"setSignature:", @"setIcon:",
+                             @"setFaceMD5:", @"setNobilityInfo:" ];
+    NSString *uidSetter = @"setUid:";
+
+    NSInteger classes = 0;
+    for (NSString *cn in clsNames) {
+        Class c = objc_getClass(cn.UTF8String);
+        if (!c) continue;
+        classes++;
+        for (NSString *st in objSetters) {
+            TTVHookObjSetter(c, st, [cn stringByAppendingString:st],
+                             ^(id obj, id arg) { TTVCacheCommitSoon(obj); });
+        }
+        TTVHookU32Setter(c, uidSetter);
+        // 记录首个被 hook 到的模型，出问题时看日志就知道走的是哪条路
+        if (gSawUgc.count < 6 && ![gSawUgc containsObject:@(classes)]) {
+            [gSawUgc addObject:@(classes)];
+        }
+    }
+
+    TLog(ChStat, @"观众缓存 hook 已装：%ld 个模型 × %lu 个字段（uid/昵称/签名/头像/会员/贵族）",
+         (long)classes, (unsigned long)(objSetters.count + 1));
 }
 
 // ---------------------------------------------------------------- 设置项
@@ -5303,6 +5445,7 @@ static void GuestKickGuest(uint64_t uid) {
 }
 
 static void GuestKickAll(void) {
+    @try { [[TTRoomFeed shared] clearAll]; } @catch (NSException *e) {}
     if (gArrived.count) TLog(ChStat, @"清空房里 %lu 位本地观众", (unsigned long)gArrived.count);
     [gArrived removeAllObjects];
     [gExpire removeAllObjects];
@@ -5349,6 +5492,332 @@ static void InstallGuestEngine(void) {
 // ---------------------------------------------------------------- 进房
 
 static void GuestTick(void);
+static BOOL IsInVoiceRoom(void);
+
+// ---------------------------------------------------------------- v22 房间公屏播报
+// 目的是让「本地进房」看起来跟真人进房一样：公屏位置逐条冒出
+// 「头像 + 昵称 进入房间」，最多 3 条向上堆、4 秒淡出，点头像能看这个人的真实资料。
+// 数据全部来自访客缓存（真实主页抓到的），不构造任何消息、不发网络请求。
+
+static NSCache *gAvatarCache;
+
+static void TTVLoadAvatar(NSString *url, UIImageView *iv) {
+    if (![url isKindOfClass:[NSString class]] || url.length < 8 || !iv) return;
+    if (!gAvatarCache) {
+        gAvatarCache = [NSCache new];
+        gAvatarCache.countLimit = 240;
+    }
+    UIImage *hit = [gAvatarCache objectForKey:url];
+    if (hit) { iv.image = hit; return; }
+
+    NSURL *u = [NSURL URLWithString:url];
+    if (!u) return;
+    __weak UIImageView *wiv = iv;
+    NSURLSessionDataTask *t = [[NSURLSession sharedSession] dataTaskWithURL:u
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (!data.length || err) return;
+        UIImage *img = [UIImage imageWithData:data];
+        if (!img) return;
+        [gAvatarCache setObject:img forKey:url];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIImageView *sv = wiv;
+            if (sv) {
+                sv.image = img;
+                sv.contentMode = UIViewContentModeScaleAspectFill;
+            }
+        });
+    }];
+    [t resume];
+}
+
+@interface TTRoomFeed : UIView
++ (instancetype)shared;
+- (void)pushGuest:(NSDictionary *)d;
+- (void)clearAll;
+@end
+
+@implementation TTRoomFeed {
+    NSMutableArray<UIView *> *_bars;
+    UIView *_card;
+}
+
++ (instancetype)shared {
+    static TTRoomFeed *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [[TTRoomFeed alloc] initWithFrame:CGRectZero]; });
+    return s;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = YES;
+    _bars = [NSMutableArray array];
+    return self;
+}
+
+- (void)attach {
+    UIWindow *kw = KeyWin();
+    if (!kw) return;
+    if (self.superview != kw) {
+        [self removeFromSuperview];
+        [kw addSubview:self];
+    }
+    self.frame = kw.bounds;
+    [kw bringSubviewToFront:self];
+}
+
+// 只有播报条和资料卡吃触摸，别的全部返回 nil —— 否则整间房都点不动了。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.01 || !self.isUserInteractionEnabled) return nil;
+    if (_card && _card.superview) {
+        if (CGRectContainsPoint(_card.frame, point)) {
+            CGPoint p = [self convertPoint:point toView:_card];
+            return [_card hitTest:p withEvent:event];
+        }
+        return nil;
+    }
+    for (UIView *b in [_bars reverseObjectEnumerator]) {
+        if (!b.hidden && CGRectContainsPoint(b.frame, point)) {
+            CGPoint p = [self convertPoint:point toView:b];
+            return [b hitTest:p withEvent:event];
+        }
+    }
+    return nil;
+}
+
+- (void)onTapBar:(UIButton *)b {
+    [self showCard:(uint64_t)b.tag];
+}
+
+- (void)pushGuest:(NSDictionary *)d {
+    if (![d isKindOfClass:[NSDictionary class]]) return;
+    [self attach];
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height;
+    if (W < 120 || H < 120) return;
+
+    NSString *nick = d[@"n"];
+    if (![nick isKindOfClass:[NSString class]] || !nick.length) nick = @"游客";
+    uint64_t uid = [d[@"u"] unsignedLongLongValue];
+
+    CGFloat barH = 36, barW = MIN(W - 96, 236);
+    CGFloat y = H * 0.54;
+
+    // 已有的往上顶一格，做出「公屏往上滚」的观感
+    for (UIView *b in _bars) {
+        [UIView animateWithDuration:0.20 delay:0
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            b.frame = CGRectOffset(b.frame, 0, -(barH + 6));
+            b.alpha = MAX(0.25, b.alpha - 0.18);
+        } completion:nil];
+    }
+
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(10, y, barW, barH)];
+    bar.backgroundColor = [UIColor colorWithWhite:0.02 alpha:0.46];
+    bar.layer.cornerRadius = barH / 2.0;
+    bar.layer.cornerCurve = kCACornerCurveContinuous;
+    bar.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+    bar.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
+    bar.clipsToBounds = YES;
+
+    UIImageView *av = [[UIImageView alloc] initWithFrame:CGRectMake(2, 2, barH - 4, barH - 4)];
+    av.layer.cornerRadius = (barH - 4) / 2.0;
+    av.clipsToBounds = YES;
+    av.backgroundColor = [UIColor colorWithWhite:1 alpha:0.18];
+    av.contentMode = UIViewContentModeScaleAspectFill;
+    [bar addSubview:av];
+
+    NSString *iconURL = d[@"a"];
+    if ([iconURL isKindOfClass:[NSString class]] && iconURL.length > 8) {
+        TTVLoadAvatar(iconURL, av);
+    } else {
+        UILabel *ini = [[UILabel alloc] initWithFrame:av.bounds];
+        ini.text = [nick substringToIndex:1];
+        ini.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        ini.textColor = [UIColor whiteColor];
+        ini.textAlignment = NSTextAlignmentCenter;
+        [av addSubview:ini];
+    }
+
+    NSInteger vip = [d[@"v"] integerValue];
+    NSInteger noble = [d[@"no"] integerValue];
+    CGFloat textX = (barH - 4) + 8;
+    if (vip > 0 || noble > 0) {
+        // 会员 / 贵族小标：直接用包内的官方图标，取不到就不画
+        NSString *iname = (noble > 0)
+            ? [NSString stringWithFormat:@"noble_%ld", (long)MIN(noble, 9)]
+            : [NSString stringWithFormat:@"ic_profile_superplayer_lv%ld", (long)MIN(MAX(vip, 1), 8)];
+        UIImage *tag = [UIImage imageNamed:iname];
+        if (tag) {
+            UIImageView *tv = [[UIImageView alloc] initWithFrame:CGRectMake(textX, 9, 18, 18)];
+            tv.image = tag;
+            tv.contentMode = UIViewContentModeScaleAspectFit;
+            [bar addSubview:tv];
+            textX += 22;
+        }
+    }
+
+    NSMutableAttributedString *as = [[NSMutableAttributedString alloc]
+        initWithString:nick
+            attributes:@{ NSForegroundColorAttributeName:
+                              [UIColor colorWithRed:0.56 green:0.82 blue:1.0 alpha:1.0],
+                          NSFontAttributeName:
+                              [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold] }];
+    [as appendAttributedString:[[NSAttributedString alloc]
+        initWithString:@" 进入房间"
+            attributes:@{ NSForegroundColorAttributeName:
+                              [UIColor colorWithWhite:1.0 alpha:0.86],
+                          NSFontAttributeName:
+                              [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular] }]];
+
+    UILabel *lab = [[UILabel alloc] initWithFrame:
+        CGRectMake(textX, 0, barW - textX - 10, barH)];
+    lab.attributedText = as;
+    lab.lineBreakMode = NSLineBreakByTruncatingTail;
+    [bar addSubview:lab];
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+    btn.frame = bar.bounds;
+    btn.backgroundColor = [UIColor clearColor];
+    btn.tag = (NSInteger)uid;
+    [btn addTarget:self action:@selector(onTapBar:) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:btn];
+
+    bar.alpha = 0.0;
+    bar.frame = CGRectOffset(bar.frame, -26, 0);
+    [self addSubview:bar];
+    [_bars addObject:bar];
+
+    [UIView animateWithDuration:0.26 delay:0 options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        bar.alpha = 1.0;
+        bar.frame = CGRectOffset(bar.frame, 26, 0);
+    } completion:nil];
+
+    while (_bars.count > 3) {
+        UIView *old = _bars.firstObject;
+        [_bars removeObjectAtIndex:0];
+        [old removeFromSuperview];
+    }
+
+    __weak UIView *wbar = bar;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIView *b = wbar;
+        if (!b || !b.superview) return;
+        [UIView animateWithDuration:0.5 animations:^{ b.alpha = 0.0; }
+                         completion:^(BOOL f) { [b removeFromSuperview]; }];
+    });
+}
+
+- (void)clearAll {
+    for (UIView *b in [_bars copy]) [b removeFromSuperview];
+    [_bars removeAllObjects];
+    if (_card) { [_card removeFromSuperview]; _card = nil; }
+}
+
+// 资料卡：昵称 / ID / 签名 / 会员 / 贵族，全部是缓存里这个人的真实字段
+- (void)showCard:(uint64_t)uid {
+    [self attach];
+    if (_card) { [_card removeFromSuperview]; _card = nil; }
+
+    GuestCacheLoad();
+    NSDictionary *d = gGuestMap[@(uid)];
+    if (!d) return;
+
+    NSString *nick = d[@"n"] ?: @"游客";
+    NSString *sig = d[@"s"]; if (![sig isKindOfClass:[NSString class]]) sig = @"";
+    NSInteger vip = [d[@"v"] integerValue];
+    NSInteger noble = [d[@"no"] integerValue];
+
+    CGFloat W = self.bounds.size.width;
+    CGFloat cw = MIN(W - 56, 288);
+    CGFloat ch = sig.length ? 224 : 200;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((W - cw) / 2.0,
+                                                            self.bounds.size.height * 0.30,
+                                                            cw, ch)];
+    card.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.97];
+    card.layer.cornerRadius = 18;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+
+    UIImageView *av = [[UIImageView alloc] initWithFrame:CGRectMake((cw - 64) / 2.0, 18, 64, 64)];
+    av.layer.cornerRadius = 32;
+    av.clipsToBounds = YES;
+    av.backgroundColor = [UIColor colorWithWhite:1 alpha:0.16];
+    av.contentMode = UIViewContentModeScaleAspectFill;
+    [card addSubview:av];
+    NSString *iconURL = d[@"a"];
+    if ([iconURL isKindOfClass:[NSString class]] && iconURL.length > 8) {
+        TTVLoadAvatar(iconURL, av);
+    } else {
+        UILabel *ini = [[UILabel alloc] initWithFrame:av.bounds];
+        ini.text = [nick substringToIndex:1];
+        ini.font = [UIFont systemFontOfSize:26 weight:UIFontWeightSemibold];
+        ini.textColor = [UIColor whiteColor];
+        ini.textAlignment = NSTextAlignmentCenter;
+        [av addSubview:ini];
+    }
+
+    UILabel *nm = [[UILabel alloc] initWithFrame:CGRectMake(14, 92, cw - 28, 22)];
+    nm.text = nick;
+    nm.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    nm.textColor = [UIColor whiteColor];
+    nm.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:nm];
+
+    NSMutableArray *tags = [NSMutableArray array];
+    if (noble > 0) [tags addObject:[NSString stringWithFormat:@"贵族 Lv%ld", (long)noble]];
+    if (vip > 0)   [tags addObject:[NSString stringWithFormat:@"会员 Lv%ld", (long)vip]];
+    NSString *tagLine = tags.count ? [tags componentsJoinedByString:@" · "] : @"普通用户";
+    UILabel *tg = [[UILabel alloc] initWithFrame:CGRectMake(14, 116, cw - 28, 18)];
+    tg.text = tagLine;
+    tg.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    tg.textColor = [UIColor colorWithRed:1.0 green:0.80 blue:0.36 alpha:1.0];
+    tg.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:tg];
+
+    UILabel *idlab = [[UILabel alloc] initWithFrame:CGRectMake(14, 138, cw - 28, 18)];
+    idlab.text = [NSString stringWithFormat:@"TT号 %llu", uid];
+    idlab.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+    idlab.textColor = [UIColor colorWithWhite:1 alpha:0.62];
+    idlab.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:idlab];
+
+    if (sig.length) {
+        UILabel *sl = [[UILabel alloc] initWithFrame:CGRectMake(16, 160, cw - 32, 34)];
+        sl.text = sig;
+        sl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+        sl.textColor = [UIColor colorWithWhite:1 alpha:0.52];
+        sl.numberOfLines = 2;
+        sl.textAlignment = NSTextAlignmentCenter;
+        [card addSubview:sl];
+    }
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(0, ch - 38, cw, 34);
+    [close setTitle:@"关闭" forState:UIControlStateNormal];
+    [close setTitleColor:[UIColor colorWithWhite:1 alpha:0.75] forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    [close addTarget:self action:@selector(onCloseCard) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:close];
+
+    card.alpha = 0.0;
+    [self addSubview:card];
+    _card = card;
+    [UIView animateWithDuration:0.18 animations:^{ card.alpha = 1.0; }];
+}
+
+- (void)onCloseCard {
+    if (!_card) return;
+    UIView *c = _card;
+    _card = nil;
+    [UIView animateWithDuration:0.15 animations:^{ c.alpha = 0.0; }
+                     completion:^(BOOL f) { [c removeFromSuperview]; }];
+}
+
+@end
 
 static BOOL GuestArriveOne(void) {
     GuestCacheLoad();
@@ -5392,7 +5861,7 @@ static BOOL GuestArriveOne(void) {
          nick, (unsigned long)gArrived.count, (long)GuestStaySeconds());
 
     if (gGuestFeed) {
-        @try { [[TTGiftFx shared] playEnter:nick]; } @catch (NSException *e) {}
+        @try { [[TTRoomFeed shared] pushGuest:d]; } @catch (NSException *e) {}
     }
     GuestHudReload();
     return YES;
@@ -5400,6 +5869,12 @@ static BOOL GuestArriveOne(void) {
 
 static void GuestTick(void) {
     if (!gGuestRunning || gGuestLeft <= 0) { gGuestRunning = NO; return; }
+    if (!IsInVoiceRoom()) {                 // 人已经退出房间，别在后台继续演
+        gGuestRunning = NO;
+        gGuestLeft = 0;
+        TLog(ChStat, @"已离开房间，本地进房自动停止");
+        return;
+    }
     @autoreleasepool {
         if (!GuestArriveOne()) { gGuestRunning = NO; gGuestLeft = 0; return; }
     }
@@ -5410,9 +5885,58 @@ static void GuestTick(void) {
                    dispatch_get_main_queue(), ^{ GuestTick(); });
 }
 
+// ---------------------------------------------------------------- 是否在语音房里
+// 「进房」必须发生在真实房间里才有意义 —— 否则进来的只是面板上的名单。
+// CommonRealTimeVoiceRoomViewController 是 TT 的房间主 VC，子类/容器类都带 VoiceRoom。
+
+static NSString *gGuestErr;
+
+static BOOL TTVClassIsRoom(Class c) {
+    if (!c) return NO;
+    NSString *n = NSStringFromClass(c);
+    if (!n.length) return NO;
+    return ([n rangeOfString:@"VoiceRoom"].location != NSNotFound) ||
+           ([n rangeOfString:@"LiveRoom"].location  != NSNotFound) ||
+           ([n rangeOfString:@"RealTimeRoom"].location != NSNotFound);
+}
+
+static BOOL TTVVCIsRoom(UIViewController *vc, int depth) {
+    if (!vc || depth > 8) return NO;
+    if (TTVClassIsRoom([vc class])) return YES;
+    for (UIViewController *ch in vc.childViewControllers) {
+        if (TTVVCIsRoom(ch, depth + 1)) return YES;
+    }
+    if (vc.presentedViewController && TTVVCIsRoom(vc.presentedViewController, depth + 1)) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL IsInVoiceRoom(void) {
+    @try {
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (w.hidden) continue;
+            if (w.windowLevel > UIWindowLevelAlert) continue;   // 跳过我们自己的面板窗口
+            if (TTVVCIsRoom(w.rootViewController, 0)) return YES;
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
+static NSString *GuestLastError(void) { return gGuestErr; }
+
 static BOOL GuestStart(NSInteger n) {
     GuestCacheLoad();
-    if (gGuestMap.count == 0) return NO;
+    gGuestErr = nil;
+    if (gGuestMap.count == 0) {
+        gGuestErr = @"缓存里还没有人 —— 先去广场点开几个别人的主页";
+        return NO;
+    }
+    if (!IsInVoiceRoom()) {
+        gGuestErr = @"当前不在语音房间里 —— 先进一个房间，再回来点开始";
+        TLog(ChStat, @"本地进房被拦下：不在房间内");
+        return NO;
+    }
     if (n <= 0) n = GuestTargetCount();
     GuestSetTarget(n);
     if (!gArrived) gArrived = [NSMutableArray array];
