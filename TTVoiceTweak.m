@@ -1,20 +1,17 @@
 //
-//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v12
+//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v13
 //
-//  v12 修的是一处真实崩溃（v10/v11 第一次启动闪退的同一个根因）：
-//    崩溃栈：Swift.UnsafeBufferPointer.baseAddress → abort
-//            ← HookOne + 544 ← ScanAndHook + 896
-//    即在「给某个 Swift 类装 hook」时触发 Swift 运行时断言。此时还没改过任何
-//    App 行为，所以闪退与「拦截/吞方法」无关，之前的猜测全部作废。
-//    修法两条（缺一不可）：
-//      1. 扫描阶段跳过所有 Swift 类（类名含 '.'），连 class_copyMethodList 都不调；
-//      2. HookOne 不再使用 NSMethodSignature（它会走进 Swift 桥接），
-//         改为直接解析 method_getTypeEncoding 的纯 C 类型串。
+//  v13 相对 v12 的变化：
+//    1. 功能从 3 个扩到 11 个，全部表驱动（kFeat[] 一张表决定面板、开关、日志通道）。
+//    2. hook 引擎升级为「类型感知」：除对象参数外，也支持整型参数（q/i/I/B…），
+//       因此能挂 setBadgeNumber:forKey: 这类带标量参数的方法。
+//       浮点/结构体参数一律跳过（寄存器约定不同，硬挂必崩）。
+//    3. 每个功能一条独立日志通道，日志页用横向 chip 切通道。
+//    4. 所有 hook 都是精确白名单（类名+方法名写死），取不到就跳过并计数，
+//       不再对全库盲扫（v10/v11 闪退就是盲扫扫到 Swift 类导致的）。
 //
-//  面板重做为两级：
-//      一级 seg：[功能] [日志]
-//        功能：增强开关（去广告/防撤回/版本伪装）+ 维护（重新扫描/清崩溃日志/复制）
-//        日志：二级筛选（全部/核心/扫描/去广告/防撤回/崩溃）+ 文本视图
+//  仍未做（故意不做）：任何带 Risk / JailBreak / deviceId / 支付 / 余额 的方法。
+//  这些碰了要么封号要么违法，且服务端校验，本地改了也没用。
 //
 
 #import <UIKit/UIKit.h>
@@ -22,6 +19,7 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <string.h>
+#import <strings.h>
 #import <stdio.h>
 #import <unistd.h>
 #import <fcntl.h>
@@ -30,80 +28,73 @@
 #import <execinfo.h>
 #import <mach-o/dyld.h>
 #include <stdarg.h>
+#include <stdlib.h>
 
-#pragma mark - 功能定义
+#pragma mark - 日志通道
 
-typedef NS_ENUM(NSInteger, TTFeature) {
-    FCore = 0,
-    FAd,
-    FRevoke,
-    FSpoof,
-    FScan,
-    FCount
+typedef NS_ENUM(NSInteger, TTLogCh) {
+    ChCore = 0,   // 模块自身
+    ChScan,       // 安装 / 扫描
+    ChSplash,     // 开屏广告
+    ChInter,      // 插屏广告
+    ChReward,     // 激励视频
+    ChRoomAd,     // 房间推广
+    ChRecall,     // 撤回留痕
+    ChRevoke,     // 防撤回
+    ChGift,       // 礼物动画
+    ChBadge,      // 红点
+    ChTheme,      // 主题
+    ChSpoof,      // 版本伪装
+    ChCrash,      // 崩溃
+    ChCount
 };
 
-static NSString *FName(TTFeature f) {
-    switch (f) {
-        case FCore:   return @"核心";
-        case FAd:     return @"去广告";
-        case FRevoke: return @"防撤回";
-        case FSpoof:  return @"版本伪装";
-        case FScan:   return @"扫描";
-        default:      return @"其他";
+static NSString *ChName(TTLogCh c) {
+    switch (c) {
+        case ChCore:   return @"核心";
+        case ChScan:   return @"安装";
+        case ChSplash: return @"开屏广告";
+        case ChInter:  return @"插屏广告";
+        case ChReward: return @"激励视频";
+        case ChRoomAd: return @"房间推广";
+        case ChRecall: return @"撤回留痕";
+        case ChRevoke: return @"防撤回";
+        case ChGift:   return @"礼物动画";
+        case ChBadge:  return @"红点";
+        case ChTheme:  return @"主题";
+        case ChSpoof:  return @"版本伪装";
+        case ChCrash:  return @"崩溃";
+        default:       return @"其他";
     }
 }
 
-static NSUInteger FCap(TTFeature f) {
-    switch (f) {
-        case FCore:   return 120;
-        case FAd:     return 70;
-        case FRevoke: return 70;
-        case FSpoof:  return 30;
-        default:      return 50;
+static NSUInteger ChCap(TTLogCh c) {
+    switch (c) {
+        case ChCore:   return 150;
+        case ChScan:   return 80;
+        case ChRecall: return 120;
+        case ChRevoke: return 80;
+        case ChSplash:
+        case ChInter:
+        case ChReward: return 60;
+        case ChGift:   return 60;
+        case ChBadge:  return 40;
+        default:       return 30;
     }
 }
 
-static NSString *const kAdKey    = @"ttvc_feat_ad";
-static NSString *const kRevKey   = @"ttvc_feat_revoke";
-static NSString *const kSpoofKey = @"ttvc_feat_spoof";
-static NSString *const kScanOff  = @"ttvc_scan_off";
-static NSString *const kBuildKey = @"ttvc_build";
-
-static const NSInteger kBuildNo = 12;
-
-static NSMutableArray *gLogs[FCount];
-static NSUInteger      gHits[FCount];
-static NSUInteger      gSkips[FCount];
+static NSMutableArray *gLogs[ChCount];
+static NSUInteger      gHit[ChCount];
+static NSUInteger      gDrop[ChCount];
 static NSObject       *gLock;
 static CFAbsoluteTime  gT0;
-static BOOL            gSafeMode;
-static BOOL            gScanRunning;
 
 static NSString *TS(void) {
     if (gT0 <= 0) return @"[  0.000]";
     return [NSString stringWithFormat:@"[%7.3f]", CFAbsoluteTimeGetCurrent() - gT0];
 }
 
-static BOOL FeatOn(NSString *key, BOOL def) {
-    id v = [[NSUserDefaults standardUserDefaults] objectForKey:key];
-    return v ? [v boolValue] : def;
-}
-
-static void FeatSet(NSString *key, BOOL on) {
-    [[NSUserDefaults standardUserDefaults] setObject:@(on) forKey:key];
-    [[NSUserDefaults standardUserDefaults] synchronize];
-}
-
-static BOOL FeatureEnabled(TTFeature f) {
-    switch (f) {
-        case FAd:     return FeatOn(kAdKey, YES);
-        case FRevoke: return FeatOn(kRevKey, NO);
-        case FSpoof:  return FeatOn(kSpoofKey, NO);
-        default:      return YES;
-    }
-}
-
-static void TLog(TTFeature f, NSString *fmt, ...) {
+static void TLog(TTLogCh ch, NSString *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -113,24 +104,87 @@ static void TLog(TTFeature f, NSString *fmt, ...) {
 
     if (!gLock) gLock = [NSObject new];
     @synchronized (gLock) {
-        if (!gLogs[f]) gLogs[f] = [NSMutableArray array];
-        [gLogs[f] addObject:line];
-        while (gLogs[f].count > FCap(f)) [gLogs[f] removeObjectAtIndex:0];
+        if (!gLogs[ch]) gLogs[ch] = [NSMutableArray array];
+        [gLogs[ch] addObject:line];
+        while (gLogs[ch].count > ChCap(ch)) [gLogs[ch] removeObjectAtIndex:0];
+        gHit[ch]++;
+        if (gHit[ch] > 800) gDrop[ch]++;
     }
-    if (gHits[f] < 400) NSLog(@"[TTV/%@] %@", FName(f), line);
+    if (gHit[ch] <= 500) NSLog(@"[TTV/%@] %@", ChName(ch), line);
 }
 
-static NSArray *FCopyLogs(TTFeature f) {
+static NSArray *ChLogs(TTLogCh ch) {
     if (!gLock) gLock = [NSObject new];
     @synchronized (gLock) {
-        return gLogs[f] ? [gLogs[f] copy] : @[];
+        return gLogs[ch] ? [gLogs[ch] copy] : @[];
     }
 }
+
+#pragma mark - 功能表
+
+typedef NS_ENUM(NSInteger, TTFeat) {
+    FeatSplash = 0,
+    FeatInter,
+    FeatReward,
+    FeatRoomAd,
+    FeatRecall,
+    FeatRevoke,
+    FeatGift,
+    FeatBadge,
+    FeatDark,
+    FeatLight,
+    FeatSpoof,
+    FeatCount
+};
+
+typedef struct {
+    const char *key;      // NSUserDefaults 键
+    const char *title;    // 面板标题
+    const char *desc;     // 面板副标题
+    BOOL        defOn;    // 默认开关
+    BOOL        risky;    // 实验性（面板标"实验"）
+    TTLogCh     ch;       // 独立日志通道
+} FeatMeta;
+
+static const FeatMeta kFeat[FeatCount] = {
+    [FeatSplash] = {"ttvc_f_ad_splash", "开屏广告",   "拦住广告 SDK 的开屏展示调用",        YES, NO,  ChSplash},
+    [FeatInter]  = {"ttvc_f_ad_inter",  "插屏广告",   "拦住插屏 / 全屏广告的展示调用",      YES, NO,  ChInter},
+    [FeatReward] = {"ttvc_f_ad_reward", "激励视频",   "拦住激励视频展示，看广告领奖会失效", YES, NO,  ChReward},
+    [FeatRoomAd] = {"ttvc_f_room_ad",   "房间推广",   "跳过房间广告配置处理",              NO,  YES, ChRoomAd},
+    [FeatRecall] = {"ttvc_f_recall",    "撤回留痕",   "只记录删除 / 撤回调用，不改行为",    YES, NO,  ChRecall},
+    [FeatRevoke] = {"ttvc_f_revoke",    "防撤回",     "拦住删除调用，消息留在本地",        NO,  YES, ChRevoke},
+    [FeatGift]   = {"ttvc_f_gift",      "礼物动画",   "礼物照收，动画视图隐藏",            NO,  YES, ChGift},
+    [FeatBadge]  = {"ttvc_f_badge",     "红点清零",   "徽标数字强制写 0",                  NO,  YES, ChBadge},
+    [FeatDark]   = {"ttvc_f_dark",      "强制深色",   "所有窗口切 Dark 外观",              NO,  YES, ChTheme},
+    [FeatLight]  = {"ttvc_f_light",     "强制浅色",   "所有窗口切 Light 外观",             NO,  YES, ChTheme},
+    [FeatSpoof]  = {"ttvc_f_spoof",     "版本伪装",   "Bundle 版本号改成目标值",           NO,  YES, ChSpoof},
+};
+
+static BOOL gFeat[FeatCount];
+static NSString *FKey(TTFeat f) { return [NSString stringWithUTF8String:kFeat[f].key]; }
+static NSString *FName(TTFeat f) { return [NSString stringWithUTF8String:kFeat[f].title]; }
+
+static void FeatLoad(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    for (int i = 0; i < FeatCount; i++) {
+        id v = [u objectForKey:FKey((TTFeat)i)];
+        gFeat[i] = v ? [v boolValue] : kFeat[i].defOn;
+    }
+}
+
+static void FeatSet(TTFeat f, BOOL on) {
+    gFeat[f] = on;
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setObject:@(on) forKey:FKey(f)];
+    [u synchronize];
+}
+
+static BOOL FeatOn(TTFeat f) { return gFeat[f]; }
 
 #pragma mark - 崩溃自证
 
-static int    gCrashFd = -1;
-static char   gCrashPathBuf[1024];
+static int   gCrashFd = -1;
+static char  gCrashPathBuf[1024];
 
 static const char *CrashLogPathC(void) {
     if (gCrashPathBuf[0]) return gCrashPathBuf;
@@ -148,22 +202,22 @@ static NSString *CrashLogPath(void) {
     return [NSString stringWithUTF8String:CrashLogPathC()];
 }
 
-static void CrashWriteRaw(const char *s, size_t n) {
+static void CW(const char *s, size_t n) {
     if (gCrashFd >= 0 && s && n) { write(gCrashFd, s, n); fsync(gCrashFd); }
 }
 
-static void CrashWriteStr(NSString *s) {
+static void CWS(NSString *s) {
     if (!s.length) return;
     const char *c = s.UTF8String;
-    if (c) CrashWriteRaw(c, strlen(c));
+    if (c) CW(c, strlen(c));
 }
 
 static void TTExceptionHandler(NSException *e) {
     @autoreleasepool {
-        CrashWriteStr([NSString stringWithFormat:
-            @"\n===== ObjC 异常 =====\ntime=%ld\nname=%@\nreason=%@\n栈:\n%@\n",
-            (long)time(NULL), e.name, e.reason,
-            [[e callStackSymbols] componentsJoinedByString:@"\n"]]);
+        CWS([NSString stringWithFormat:
+             @"\n===== ObjC 异常 =====\ntime=%ld\nname=%@\nreason=%@\n栈:\n%@\n",
+             (long)time(NULL), e.name, e.reason,
+             [[e callStackSymbols] componentsJoinedByString:@"\n"]]);
     }
 }
 
@@ -179,26 +233,25 @@ static void TTSignalHandler(int sig, siginfo_t *info, void *ctx) {
                      sig == SIGTRAP ? "SIGTRAP" : "other",
                      (long)time(NULL), (void *)(info ? info->si_addr : 0),
                      (void *)_dyld_get_image_vmaddr_slide(0));
-    CrashWriteRaw(buf, (size_t)n);
+    CW(buf, (size_t)n);
 
     void *bt[48];
     int cnt = backtrace(bt, 48);
     if (cnt > 0 && gCrashFd >= 0) backtrace_symbols_fd(bt, cnt, gCrashFd);
-
     if (gCrashFd >= 0) fsync(gCrashFd);
+
     signal(sig, SIG_DFL);
     raise(sig);
 }
 
 static void InstallCrashCatcher(void) {
     gCrashFd = open(CrashLogPathC(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-
     NSSetUncaughtExceptionHandler(&TTExceptionHandler);
 
-    static char gAltStack[SIGSTKSZ * 2];
+    static char altStack[SIGSTKSZ * 2];
     stack_t ss;
-    ss.ss_sp = gAltStack;
-    ss.ss_size = sizeof gAltStack;
+    ss.ss_sp = altStack;
+    ss.ss_size = sizeof altStack;
     ss.ss_flags = 0;
     sigaltstack(&ss, NULL);
 
@@ -241,21 +294,18 @@ static BOOL CrashGuard(void) {
     return suspect;
 }
 
-#pragma mark - 纯 C 类型编码解析
-//
-//  以前用 NSMethodSignature，它对 Swift 方法会走进 Swift 运行时（就是本次崩溃）。
-//  这里只读 method_getTypeEncoding 的字符串，纯 C 处理，绝不进入 Swift。
+#pragma mark - 类型编码解析
 
 static const char *SkipEncType(const char *p) {
     if (!p || !*p) return p;
-    while (*p && strchr("rnNoORVA", *p)) p++;          // 限定符
+    while (*p && strchr("rnNoORVA", *p)) p++;
     if (!*p) return p;
     switch (*p) {
         case '^':
             return SkipEncType(p + 1);
         case '@': {
             p++;
-            if (*p == '?') { p++; break; }             // block
+            if (*p == '?') { p++; break; }
             if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p) p++; }
             break;
         }
@@ -288,20 +338,27 @@ static void SkipEncOffset(const char **pp) {
     *pp = p;
 }
 
-/// 返回 NO 表示"不能安全 hook"，并给出原因码
-/// 原因：1 无编码 / 2 返回非 void / 3 参数非对象 / 4 参数超 4 个
-static BOOL AnalyzeMethod(Method m, int *outN, BOOL *outHasBlock, int *outReason) {
-    *outN = 0; *outHasBlock = NO; *outReason = 0;
+// 返回值类别
+#define RET_VOID 0
+#define RET_BOOL 1
+
+/// 解析签名。返回 NO 表示不可安全 hook。
+/// 拒绝：无编码 / 返回非 void 非 BOOL / 参数含浮点或结构体 / 参数超过 4 个
+static BOOL AnalyzeSig(Method m, int *outN, int *outRet, BOOL *outHasBlock, int *reason) {
+    *outN = 0; *outRet = RET_VOID; *outHasBlock = NO; *reason = 0;
     const char *enc = method_getTypeEncoding(m);
-    if (!enc || !*enc) { *outReason = 1; return NO; }
+    if (!enc || !*enc) { *reason = 1; return NO; }
 
     const char *p = enc;
     while (*p && strchr("rnNoORVA", *p)) p++;
-    char retChar = *p;
-    if (retChar != 'v') { *outReason = 2; return NO; }
+    char rc = *p;
+    if (rc == 'v') *outRet = RET_VOID;
+    else if (rc == 'B' || rc == 'c' || rc == 'i' || rc == 'q' ||
+             rc == 'I' || rc == 'Q' || rc == 's' || rc == 'S') *outRet = RET_BOOL;
+    else { *reason = 2; return NO; }        // 指针/结构/浮点返回：一律放弃
 
     p = SkipEncType(p);
-    SkipEncOffset(&p);                                  // 返回值帧大小
+    SkipEncOffset(&p);                       // 返回值帧大小
 
     int argc = 0;
     while (*p) {
@@ -310,204 +367,317 @@ static BOOL AnalyzeMethod(Method m, int *outN, BOOL *outHasBlock, int *outReason
         if (!*t) break;
         char c = *t;
 
-        if (argc >= 2) {                                // 跳过 self / _cmd
-            if (c != '@') { *outReason = 3; return NO; }
-            if (*(t + 1) == '?') *outHasBlock = YES;
+        // 浮点 / 结构体 / 数组 参数：寄存器约定不同，跳过
+        if (c == 'f' || c == 'd' || c == 'D' || c == '{' || c == '(' || c == '[') {
+            *reason = 5; return NO;
+        }
+        if (argc >= 2) {
+            if (c == '@') {
+                if (*(t + 1) == '?') *outHasBlock = YES;
+            } else if (!strchr("qQiIsSBcC#:*^", c)) {
+                *reason = 3; return NO;
+            }
         }
         p = SkipEncType(p);
         SkipEncOffset(&p);
         argc++;
-        if (argc > 12) { *outReason = 3; return NO; }    // 编码异常，放弃
+        if (argc > 12) { *reason = 3; return NO; }
     }
 
     int n = argc >= 2 ? argc - 2 : 0;
-    if (n > 4) { *outReason = 4; return NO; }
+    if (n > 4) { *reason = 4; return NO; }
     *outN = n;
     return YES;
 }
 
 #pragma mark - hook 引擎
 
-static NSMutableSet *gSeenMethods;
-static NSUInteger gAdCand, gRevCand, gAdHook, gRevHook, gClassScanned, gClassTotal, gSwiftSkipped;
+static NSMutableSet *gInstalled;        // 已装 Method
+static NSUInteger gHookOK, gHookMiss;
+static NSUInteger gFeatHook[FeatCount];
+static BOOL gInstallRunning;
 
-static void HookOne(Class cls, SEL sel, BOOL isMeta, TTFeature feat, BOOL canBlock,
-                    NSUInteger *skipCounter, NSUInteger *okCounter) {
+static void HideAnimView(id self) {
+    SEL g = sel_registerName("animateView");
+    if (![self respondsToSelector:g]) return;
+    id v = ((id (*)(id, SEL))objc_msgSend)(self, g);
+    if ([v isKindOfClass:[UIView class]]) ((UIView *)v).hidden = YES;
+}
+
+static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlock,
+                       const char *note) {
+    if (!cls || !sel) { gHookMiss++; return; }
     Method m = isMeta ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
-    if (!m) { (*skipCounter)++; return; }
-    if (!gSeenMethods) gSeenMethods = [NSMutableSet set];
-    NSValue *key = [NSValue valueWithPointer:(const void *)m];
-    @synchronized (gSeenMethods) {
-        if ([gSeenMethods containsObject:key]) return;
-        [gSeenMethods addObject:key];
-    }
+    if (!m) { gHookMiss++; return; }
 
-    int n = 0; BOOL hasBlock = NO; int reason = 0;
-    if (!AnalyzeMethod(m, &n, &hasBlock, &reason)) { (*skipCounter)++; return; }
+    int n = 0, ret = 0, reason = 0; BOOL hasBlock = NO;
+    if (!AnalyzeSig(m, &n, &ret, &hasBlock, &reason)) { gHookMiss++; return; }
+    if (ret != RET_VOID && (n == 0 || n >= 3)) { gHookMiss++; return; }
+
+    if (!gInstalled) gInstalled = [NSMutableSet set];
+    NSValue *key = [NSValue valueWithPointer:(const void *)m];
+    @synchronized (gInstalled) {
+        if ([gInstalled containsObject:key]) return;
+        [gInstalled addObject:key];
+    }
 
     BOOL canCut = canBlock && !hasBlock;
     IMP orig = method_getImplementation(m);
-    const char *cn_c = class_getName(cls);
-    const char *sn_c = sel_getName(sel);
-    NSString *cn = cn_c ? [NSString stringWithUTF8String:cn_c] : @"?";
-    NSString *sn = sn_c ? [NSString stringWithUTF8String:sn_c] : @"?";
-    char sigChar = isMeta ? '+' : '-';
+    const char *cnc = class_getName(cls);
+    const char *snc = sel_getName(sel);
+    NSString *cn = cnc ? [NSString stringWithUTF8String:cnc] : @"?";
+    NSString *sn = snc ? [NSString stringWithUTF8String:snc] : @"?";
+    char sig = isMeta ? '+' : '-';
+    NSString *noteS = note ? [NSString stringWithUTF8String:note] : @"";
+
+#define HIT_PRE()                                                                     \
+    BOOL logOn_ = (feat == FeatRecall)                                                \
+                    ? (FeatOn(FeatRecall) || FeatOn(FeatRevoke))                      \
+                    : FeatOn(feat);                                                   \
+    if (logOn_) {                                                                     \
+        if (feat == FeatRecall) {                                                     \
+            TLog(ChRecall, @"%@%c[%@ %@] %@",                                         \
+                 FeatOn(FeatRevoke) ? @"记录(将拦) " : @"记录 ", sig, cn, sn, noteS); \
+        } else if (feat == FeatGift) {                                                \
+            TLog(ChGift, @"隐藏动画 %c[%@ %@]", sig, cn, sn);                          \
+        } else {                                                                      \
+            TLog(kFeat[feat].ch, @"命中 %c[%@ %@] %@", sig, cn, sn, noteS);            \
+        }                                                                             \
+    }                                                                                 \
+    BOOL cut_ = canCut && ((feat == FeatRecall) ? FeatOn(FeatRevoke) : FeatOn(feat)); \
+    if (cut_) TLog((feat == FeatRecall) ? ChRevoke : kFeat[feat].ch,                  \
+                   @"已拦下 %c[%@ %@]", sig, cn, sn);
+
+#define CALL_VOID(ARGD, ARGS)                                                         \
+    if (!cut_) {                                                                      \
+        @try { ((void (*)(id, SEL ARGD))orig)(self, _cmd ARGS); }                      \
+        @catch (NSException *e) {}                                                    \
+    }
+
+#define CALL_BOOL(ARGD, ARGS)                                                         \
+    BOOL r_ = NO;                                                                     \
+    if (!cut_) {                                                                      \
+        @try { r_ = ((BOOL (*)(id, SEL ARGD))orig)(self, _cmd ARGS); }                 \
+        @catch (NSException *e) {}                                                    \
+    }                                                                                 \
+    return r_;
 
     switch (n) {
         case 0: {
-            method_setImplementation(m, imp_implementationWithBlock(^(id s) {
-                gHits[feat]++;
-                BOOL cut = canCut && FeatureEnabled(feat);
-                TLog(feat, @"%@ %c[%@ %@]", cut ? @"拦截" : @"命中", sigChar, cn, sn);
-                if (!cut) @try { ((void (*)(id, SEL))orig)(s, sel); } @catch (NSException *e) {}
+            method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd) {
+                HIT_PRE();
+                if (feat == FeatGift) HideAnimView(self);
+                CALL_VOID(, );
             }));
             break;
         }
         case 1: {
-            method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1) {
-                gHits[feat]++;
-                BOOL cut = canCut && FeatureEnabled(feat);
-                TLog(feat, @"%@ %c[%@ %@] arg=%@", cut ? @"拦截" : @"命中", sigChar, cn, sn,
-                     [a1 isKindOfClass:[NSString class]] ? a1 : NSStringFromClass([a1 class]));
-                if (!cut) @try { ((void (*)(id, SEL, id))orig)(s, sel, a1); } @catch (NSException *e) {}
-            }));
+            if (ret == RET_VOID) {
+                method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1) {
+                    HIT_PRE();
+                    if (feat == FeatGift) HideAnimView(self);
+                    CALL_VOID(, uint64_t a1, a1);
+                }));
+            } else {
+                method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, SEL _cmd, uint64_t a1) {
+                    HIT_PRE();
+                    CALL_BOOL(, uint64_t a1, a1);
+                }));
+            }
             break;
         }
         case 2: {
-            method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1, id a2) {
-                gHits[feat]++;
-                BOOL cut = canCut && FeatureEnabled(feat);
-                TLog(feat, @"%@ %c[%@ %@]", cut ? @"拦截" : @"命中", sigChar, cn, sn);
-                if (!cut) @try { ((void (*)(id, SEL, id, id))orig)(s, sel, a1, a2); } @catch (NSException *e) {}
-            }));
+            if (ret == RET_VOID) {
+                method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
+                    if (feat == FeatBadge && FeatOn(FeatBadge)) {
+                        TLog(ChBadge, @"清零 %c[%@ %@] key=%@", sig, cn, sn, (__bridge id)(void *)a2);
+                        @try { ((void (*)(id, SEL, uint64_t, uint64_t))orig)(self, _cmd, 0, a2); }
+                        @catch (NSException *e) {}
+                        return;
+                    }
+                    HIT_PRE();
+                    if (feat == FeatGift) HideAnimView(self);
+                    CALL_VOID(, uint64_t a1, uint64_t a2, a1, a2);
+                }));
+            } else {
+                method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
+                    HIT_PRE();
+                    CALL_BOOL(, uint64_t a1, uint64_t a2, a1, a2);
+                }));
+            }
             break;
         }
         case 3: {
-            method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1, id a2, id a3) {
-                gHits[feat]++;
-                BOOL cut = canCut && FeatureEnabled(feat);
-                TLog(feat, @"%@ %c[%@ %@]", cut ? @"拦截" : @"命中", sigChar, cn, sn);
-                if (!cut) @try { ((void (*)(id, SEL, id, id, id))orig)(s, sel, a1, a2, a3); } @catch (NSException *e) {}
+            method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1, uint64_t a2, uint64_t a3) {
+                HIT_PRE();
+                CALL_VOID(, uint64_t a1, uint64_t a2, uint64_t a3, a1, a2, a3);
             }));
             break;
         }
         default: {
-            method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1, id a2, id a3, id a4) {
-                gHits[feat]++;
-                BOOL cut = canCut && FeatureEnabled(feat);
-                TLog(feat, @"%@ %c[%@ %@]", cut ? @"拦截" : @"命中", sigChar, cn, sn);
-                if (!cut) @try { ((void (*)(id, SEL, id, id, id, id))orig)(s, sel, a1, a2, a3, a4); } @catch (NSException *e) {}
+            method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+                HIT_PRE();
+                CALL_VOID(, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, a1, a2, a3, a4);
             }));
             break;
         }
     }
-    (*okCounter)++;
+#undef HIT_PRE
+#undef CALL_VOID
+#undef CALL_BOOL
+
+    gHookOK++;
+    gFeatHook[feat]++;
+    TLog(ChScan, @"已装 %c[%@ %@] → %@ %@", sig, cn, sn, FName(feat),
+         canCut ? @"(可拦)" : @"(只记录)");
 }
 
-static BOOL SkipClassPrefix(const char *cn) {
-    static const char *prefixes[] = {"NS", "UI", "CA", "CF", "__", "Swift", "_", "WK", "AV", "SF",
-                                     "Core", "Web", "MTL", "GL", "OS_", "Tt", "GT", "RP", "MN"};
-    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        size_t L = strlen(prefixes[i]);
-        if (strncmp(cn, prefixes[i], L) == 0) return YES;
+#pragma mark - 广告 SDK
+
+static BOOL AdClassPrefix(const char *cn) {
+    static const char *pfx[] = {"CSJ", "BU", "GDT", "BeiZi", "Oct", "Sigmob",
+                                "KS", "XAd", "BaiduMob", "Pangle", "Mintegral", "ToBid"};
+    for (size_t i = 0; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
+        size_t L = strlen(pfx[i]);
+        if (strncmp(cn, pfx[i], L) == 0) return YES;
     }
     return NO;
 }
 
-static BOOL ClassHintOK(const char *cn, BOOL forAd) {
-    static const char *adHints[] = {"Splash", "Launch", "Ad", "GDT", "BU", "KS", "CSJ",
-                                    "ToBid", "Sigmob", "Pangle", "Mintegral", "Baidu",
-                                    "Mob", "Opening", "Oct"};
-    static const char *revHints[] = {"Message", "Msg", "Chat", "IM", "Conversation", "Session",
-                                     "Notify", "Revoke", "Recall", "Group", "Room", "Gift"};
-    if (forAd) {
-        for (size_t i = 0; i < sizeof(adHints) / sizeof(adHints[0]); i++)
-            if (strcasestr(cn, adHints[i])) return YES;
-    } else {
-        for (size_t i = 0; i < sizeof(revHints) / sizeof(revHints[0]); i++)
-            if (strcasestr(cn, revHints[i])) return YES;
-    }
-    return NO;
+static TTFeat AdFeatForClass(const char *cn) {
+    if (strcasestr(cn, "Splash")) return FeatSplash;
+    if (strcasestr(cn, "Interstitial") || strcasestr(cn, "FullScreen")) return FeatInter;
+    if (strcasestr(cn, "Reward")) return FeatReward;
+    return FeatCount;
 }
 
-static void ScanAndHook(void) {
-    if (gScanRunning) return;
-    gScanRunning = YES;
-    @autoreleasepool {
-        int total = objc_getClassList(NULL, 0);
-        if (total <= 0) { gScanRunning = NO; return; }
-        Class *list = (Class *)malloc(sizeof(Class) * (size_t)(total + 1));
-        if (!list) { gScanRunning = NO; return; }
-        total = objc_getClassList(list, total);
-        gClassTotal = (NSUInteger)total;
+static BOOL AdShowSel(const char *sn) {
+    if (!sn) return NO;
+    return strncasecmp(sn, "show", 4) == 0 ||
+           strncasecmp(sn, "present", 7) == 0 ||
+           strncasecmp(sn, "display", 7) == 0;
+}
 
-        NSUInteger adSkip = 0, revSkip = 0, hintHit = 0;
-        gAdCand = gRevCand = 0;
-        gSwiftSkipped = 0;
+static void InstallAdHooks(void) {
+    int total = objc_getClassList(NULL, 0);
+    if (total <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * (size_t)(total + 1));
+    if (!list) return;
+    total = objc_getClassList(list, total);
 
-        for (int i = 0; i < total; i++) {
-            @autoreleasepool {
-                @try {
-                    Class c = list[i];
-                    if (!c) continue;
-                    const char *cn = class_getName(c);
-                    if (!cn || !*cn) continue;
+    NSUInteger classHit = 0, cand = 0;
+    for (int i = 0; i < total; i++) {
+        @autoreleasepool {
+            @try {
+                Class c = list[i];
+                if (!c) continue;
+                const char *cn = class_getName(c);
+                if (!cn || !*cn || strchr(cn, '.')) continue;     // Swift 类不碰
+                if (!AdClassPrefix(cn)) continue;
+                TTFeat feat = AdFeatForClass(cn);
+                if (feat >= FeatCount) continue;
+                classHit++;
 
-                    // 关键修复 1：Swift 类一律不碰（类名形如 Module.Class）
-                    if (strchr(cn, '.')) { gSwiftSkipped++; continue; }
-                    if (SkipClassPrefix(cn)) continue;
-
-                    BOOL adOK  = ClassHintOK(cn, YES);
-                    BOOL revOK = ClassHintOK(cn, NO);
-                    if (!adOK && !revOK) continue;
-                    hintHit++;
-
-                    for (int meta = 0; meta < 2; meta++) {
-                        Class target = meta ? object_getClass(c) : c;
-                        if (meta && !object_isClass(target)) continue;
-                        unsigned int mc = 0;
-                        Method *ms = class_copyMethodList(target, &mc);
-                        if (!ms) continue;
-                        for (unsigned int j = 0; j < mc; j++) {
-                            const char *nm = sel_getName(method_getName(ms[j]));
-                            if (!nm) continue;
-
-                            if (adOK && (strstr(nm, "splash") || strstr(nm, "Splash"))) {
-                                gAdCand++;
-                                BOOL cutOK = (strncmp(nm, "show", 4) == 0) ||
-                                             (strncmp(nm, "present", 7) == 0) ||
-                                             (strncmp(nm, "display", 7) == 0);
-                                HookOne(c, method_getName(ms[j]), meta ? YES : NO, FAd, cutOK,
-                                        &adSkip, &gAdHook);
-                            } else if (revOK && (strstr(nm, "evoke") || strstr(nm, "ecall") ||
-                                                 strstr(nm, "Revoke") || strstr(nm, "Recall"))) {
-                                gRevCand++;
-                                HookOne(c, method_getName(ms[j]), meta ? YES : NO, FRevoke, NO,
-                                        &revSkip, &gRevHook);
-                            }
-                        }
-                        free(ms);
-                        gClassScanned++;
-                    }
-                } @catch (NSException *e) {
-                    TLog(FScan, @"类处理异常 %@", e.reason);
+                unsigned int mc = 0;
+                Method *ms = class_copyMethodList(c, &mc);
+                if (!ms) continue;
+                for (unsigned int j = 0; j < mc; j++) {
+                    const char *sn = sel_getName(method_getName(ms[j]));
+                    if (!AdShowSel(sn)) continue;
+                    cand++;
+                    HookMethod(c, method_getName(ms[j]), NO, feat, YES, "ad-sdk");
                 }
+                free(ms);
+            } @catch (NSException *e) {
+                TLog(ChScan, @"广告类异常 %@", e.reason);
             }
         }
-        free(list);
-        gSkips[FAd] = adSkip;
-        gSkips[FRevoke] = revSkip;
-
-        TLog(FScan, @"扫描完成：总类 %lu · 跳过 Swift 类 %lu · 类名命中 %lu · 检查 %lu",
-             (unsigned long)gClassTotal, (unsigned long)gSwiftSkipped,
-             (unsigned long)hintHit, (unsigned long)gClassScanned);
-        TLog(FScan, @"广告候选 %lu（装上 %lu / 跳过 %lu）· 撤回候选 %lu（装上 %lu / 跳过 %lu）",
-             (unsigned long)gAdCand, (unsigned long)gAdHook, (unsigned long)adSkip,
-             (unsigned long)gRevCand, (unsigned long)gRevHook, (unsigned long)revSkip);
-        TLog(FScan, @"开关：去广告 %@ · 防撤回 %@",
-             FeatureEnabled(FAd) ? @"开" : @"关", FeatureEnabled(FRevoke) ? @"开" : @"关");
     }
-    gScanRunning = NO;
+    free(list);
+    TLog(ChScan, @"广告 SDK：匹配类 %lu · 展示候选 %lu · 已装 %lu/%lu",
+         (unsigned long)classHit, (unsigned long)cand,
+         (unsigned long)(gFeatHook[FeatSplash] + gFeatHook[FeatInter] + gFeatHook[FeatReward]),
+         (unsigned long)gHookOK);
+}
+
+#pragma mark - 业务 hook
+
+static void InstallMsgHooks(void) {
+    // 撤回 / 删除链路：服务层 → DAO → UI 回调
+    Class svc = objc_getClass("TTIMService");
+    HookMethod(svc, sel_registerName("deleteMessage:"), NO, FeatRecall, YES, "im-service");
+
+    Class dao = objc_getClass("IMMessageDao");
+    HookMethod(dao, sel_registerName("deleteMessage:"), NO, FeatRecall, YES, "im-dao");
+
+    Class vc = objc_getClass("MessageViewController");
+    HookMethod(vc, sel_registerName("conversation:onDeleteMessage:"), NO, FeatRecall, YES, "im-ui");
+
+    Class svc2 = objc_getClass("TTIMService");
+    HookMethod(svc2, sel_registerName("deleteServerMessage:completion:"), NO, FeatRecall, NO, "im-server");
+}
+
+static void InstallGiftHooks(void) {
+    Class ga = objc_getClass("TTGiftAnimator");
+    if (!ga) { gHookMiss += 4; return; }
+    static const char *sels[] = {"play", "playForMp4", "playForLottie", "playForDefault"};
+    for (size_t i = 0; i < sizeof(sels) / sizeof(sels[0]); i++) {
+        HookMethod(ga, sel_registerName(sels[i]), NO, FeatGift, NO, "gift-anim");
+    }
+}
+
+static void InstallBadgeHooks(void) {
+    Class bc = objc_getClass("TTBadgeCenter");
+    HookMethod(bc, sel_registerName("setBadgeNumber:forKey:"), NO, FeatBadge, YES, "badge");
+}
+
+static void InstallRoomAdHooks(void) {
+    Class msg = objc_getClass("TTChannelWatchLiveAdvConfigMsg");
+    HookMethod(msg, sel_registerName("preDeal"), NO, FeatRoomAd, YES, "room-ad");
+}
+
+static void InstallAllHooks(void) {
+    if (gInstallRunning) return;
+    gInstallRunning = YES;
+    @autoreleasepool {
+        TLog(ChScan, @"===== 开始安装 hooks (v13) =====");
+        @try { InstallMsgHooks(); }      @catch (NSException *e) { TLog(ChScan, @"消息 hook 异常 %@", e.reason); }
+        @try { InstallGiftHooks(); }     @catch (NSException *e) { TLog(ChScan, @"礼物 hook 异常 %@", e.reason); }
+        @try { InstallBadgeHooks(); }    @catch (NSException *e) { TLog(ChScan, @"红点 hook 异常 %@", e.reason); }
+        @try { InstallRoomAdHooks(); }   @catch (NSException *e) { TLog(ChScan, @"房间广告 hook 异常 %@", e.reason); }
+        @try { InstallAdHooks(); }       @catch (NSException *e) { TLog(ChScan, @"广告 hook 异常 %@", e.reason); }
+        TLog(ChScan, @"===== 安装完成：成功 %lu · 跳过 %lu =====",
+             (unsigned long)gHookOK, (unsigned long)gHookMiss);
+        NSMutableString *s = [NSMutableString stringWithString:@"各功能已装："];
+        for (int i = 0; i < FeatCount; i++) {
+            if (gFeatHook[i]) [s appendFormat:@"%@=%lu ", FName((TTFeat)i), (unsigned long)gFeatHook[i]];
+        }
+        TLog(ChScan, @"%@", s);
+    }
+    gInstallRunning = NO;
+}
+
+#pragma mark - 主题
+
+static NSInteger ThemeMode(void) {
+    // 0 跟随 · 1 浅色 · 2 深色
+    if (FeatOn(FeatDark)) return 2;
+    if (FeatOn(FeatLight)) return 1;
+    return 0;
+}
+
+static void ApplyTheme(void) {
+    NSInteger m = ThemeMode();
+    UIUserInterfaceStyle st = (m == 2) ? UIUserInterfaceStyleDark :
+                              (m == 1) ? UIUserInterfaceStyleLight :
+                                         UIUserInterfaceStyleUnspecified;
+    @try {
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (w.overrideUserInterfaceStyle != st) w.overrideUserInterfaceStyle = st;
+        }
+    } @catch (NSException *e) {
+        TLog(ChTheme, @"应用主题异常 %@", e.reason);
+    }
 }
 
 #pragma mark - 版本伪装
@@ -520,7 +690,7 @@ static NSString *gRealBuild = @"?";
 static id (*gOrigOIK)(id, SEL, NSString *);
 static id SpoofOIK(id self, SEL _cmd, NSString *key) {
     id v = gOrigOIK ? gOrigOIK(self, _cmd, key) : nil;
-    if (FeatOn(kSpoofKey, NO) && self == [NSBundle mainBundle] && [key isKindOfClass:[NSString class]]) {
+    if (FeatOn(FeatSpoof) && self == [NSBundle mainBundle] && [key isKindOfClass:[NSString class]]) {
         if ([key isEqualToString:@"CFBundleShortVersionString"]) return kFakeShort;
         if ([key isEqualToString:@"CFBundleVersion"])            return kFakeBuild;
     }
@@ -540,22 +710,16 @@ static void InstallSpoof(void) {
                                 @"CFBundleVersion") : nil;
     if ([rs isKindOfClass:[NSString class]]) gRealShort = [rs copy];
     if ([rb isKindOfClass:[NSString class]]) gRealBuild = [rb copy];
-    TLog(FSpoof, @"真实版本 %@(%@) · 伪装 %@", gRealShort, gRealBuild,
-         FeatOn(kSpoofKey, NO) ? @"开" : @"关");
+    TLog(ChSpoof, @"真实版本 %@(%@) · 伪装目标 %@(%@)", gRealShort, gRealBuild, kFakeShort, kFakeBuild);
 }
 
 #pragma mark - 报告
 
-static NSString *FeatureReport(TTFeature f, NSUInteger show) {
+static NSString *ChReport(TTLogCh ch, NSUInteger show) {
     NSMutableString *s = [NSMutableString string];
-    NSArray *logs = FCopyLogs(f);
-    NSString *state = @"开";
-    if (f == FAd)     state = FeatureEnabled(FAd) ? @"开（拦截）" : @"关";
-    if (f == FRevoke) state = FeatureEnabled(FRevoke) ? @"开（只记录）" : @"关";
-    if (f == FSpoof)  state = FeatOn(kSpoofKey, NO) ? @"开" : @"关";
-    [s appendFormat:@"【%@】%@ · 命中 %lu · 跳过 %lu · 日志 %lu 条\n",
-        FName(f), state,
-        (unsigned long)gHits[f], (unsigned long)gSkips[f], (unsigned long)logs.count];
+    NSArray *logs = ChLogs(ch);
+    [s appendFormat:@"【%@】累计写入 %lu 条 · 缓冲 %lu 条\n",
+        ChName(ch), (unsigned long)gHit[ch], (unsigned long)logs.count];
     NSUInteger from = logs.count > show ? logs.count - show : 0;
     if (!logs.count) [s appendString:@"  (还没有日志)\n"];
     for (NSUInteger i = from; i < logs.count; i++) [s appendFormat:@"  %@\n", logs[i]];
@@ -573,30 +737,49 @@ static NSString *CrashSection(void) {
     return s;
 }
 
-static NSString *FullReport(void) {
+static NSString *StatusSection(void) {
     NSMutableString *s = [NSMutableString string];
-    [s appendString:@"TT 增强 v12 · 两级面板\n"];
-    [s appendFormat:@"宿主 %@ %@(%@)\n", [[NSBundle mainBundle] bundleIdentifier],
-        gRealShort, gRealBuild];
-    if (gSafeMode) [s appendString:@"安全模式：上次疑似闪退，本次未自动扫描\n"];
-    [s appendString:@"\n"];
-    [s appendString:CrashSection()];
-    [s appendString:FeatureReport(FCore, 20)];
-    [s appendString:FeatureReport(FScan, 14)];
-    [s appendString:FeatureReport(FAd, 20)];
-    [s appendString:FeatureReport(FRevoke, 20)];
-    [s appendString:FeatureReport(FSpoof, 6)];
-    [s appendString:@"【怎么看】\n"];
-    [s appendString:@"  · 崩溃段：栈里出现 libTTCoreSupport 就是本模块，出现 TT 就是 App 自身\n"];
-    [s appendString:@"  · 扫描段：装上 0 且跳过很多 = 类型编码不符合安全条件，看跳过数\n"];
-    [s appendString:@"  · 去广告：命中=调用未拦；拦截=已掐掉\n"];
-    [s appendString:@"  · 防撤回：只记录入口，用于定位真实撤回方法\n"];
+    [s appendFormat:@"已装 hook %lu · 跳过 %lu\n", (unsigned long)gHookOK, (unsigned long)gHookMiss];
+    [s appendString:@"开关："];
+    for (int i = 0; i < FeatCount; i++) {
+        [s appendFormat:@"%@%@ ", FName((TTFeat)i), gFeat[i] ? @"开" : @"关"];
+    }
+    [s appendString:@"\n\n"];
     return s;
 }
 
-#pragma mark - 面板（两级：功能 / 日志）
+static NSString *FullReport(void) {
+    NSMutableString *s = [NSMutableString string];
+    [s appendString:@"TT 增强 v13 · 多功能版\n"];
+    [s appendFormat:@"宿主 %@ %@(%@)\n", [[NSBundle mainBundle] bundleIdentifier],
+        gRealShort, gRealBuild];
+    [s appendString:StatusSection()];
+    [s appendString:CrashSection()];
+    [s appendString:ChReport(ChCore, 25)];
+    [s appendString:ChReport(ChScan, 20)];
+    BOOL seen[ChCount] = {NO};
+    seen[ChCore] = YES;
+    seen[ChScan] = YES;
+    seen[ChCrash] = YES;
+    for (int i = 0; i < FeatCount; i++) {
+        TTLogCh ch = kFeat[i].ch;
+        if (seen[ch]) continue;
+        seen[ch] = YES;
+        [s appendString:ChReport(ch, 12)];
+    }
+    [s appendString:@"【怎么看】\n"];
+    [s appendString:@"  · 安装段：某功能没装上是类名/方法名对不上，看「跳过」数\n"];
+    [s appendString:@"  · 开屏/插屏/激励：命中=调用过；拦下=已掐掉\n"];
+    [s appendString:@"  · 撤回留痕：记录到删除/撤回调用，说明这条链路是通的\n"];
+    [s appendString:@"  · 崩溃段：栈里出现 libTTCoreSupport 才是本模块\n"];
+    return s;
+}
 
-static UIColor *BrandBlue(void) { return [UIColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0]; }
+#pragma mark - 面板控件
+
+static UIColor *BrandBlue(void) {
+    return [UIColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:1.0];
+}
 
 static UILabel *RowLabel(NSString *text, CGFloat size, UIFontWeight w, UIColor *color) {
     UILabel *l = [UILabel new];
@@ -638,7 +821,8 @@ static UIView *Card(NSString *title, NSArray<UIView *> *rows) {
     return card;
 }
 
-static UIView *SwitchRow(NSString *title, NSString *sub, BOOL on, id target, SEL act) {
+static UIView *SwitchRow(NSString *title, NSString *sub, BOOL on, NSInteger tag,
+                         id target, SEL act) {
     UIView *row = [UIView new];
     UILabel *l = RowLabel(title, 15, UIFontWeightRegular, [UIColor labelColor]);
     l.translatesAutoresizingMaskIntoConstraints = NO;
@@ -646,6 +830,7 @@ static UIView *SwitchRow(NSString *title, NSString *sub, BOOL on, id target, SEL
 
     UISwitch *sw = [UISwitch new];
     sw.on = on;
+    sw.tag = tag;
     sw.onTintColor = BrandBlue();
     sw.translatesAutoresizingMaskIntoConstraints = NO;
     [sw addTarget:target action:act forControlEvents:UIControlEventValueChanged];
@@ -698,24 +883,28 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     return row;
 }
 
+#pragma mark - 面板
+
 @interface TTSPanelVC : UIViewController
 @end
 
 @implementation TTSPanelVC {
-    UISegmentedControl *_seg;      // 一级：功能 / 日志
-    UISegmentedControl *_logSeg;   // 二级（日志页内）：全部/核心/扫描/广告/撤回/崩溃
+    UISegmentedControl *_seg;
     UIView *_pageFunc;
     UIView *_pageLog;
     UITextView *_tv;
     UILabel *_stat;
-    NSInteger _logFilter;
+    UIScrollView *_chipBar;
+    TTLogCh _filter;
+    NSMutableArray<UIButton *> *_chips;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"TT 增强";
+    self.title = @"TT 增强 v13";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.navigationController.navigationBar.tintColor = BrandBlue();
+    _chips = [NSMutableArray array];
 
     _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"日志"]];
     _seg.selectedSegmentIndex = 0;
@@ -747,16 +936,20 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     ]];
     _pageLog.hidden = YES;
 
-    UIBarButtonItem *close = [[UIBarButtonItem alloc] initWithTitle:@"关闭"
-                                                             style:UIBarButtonItemStyleDone
-                                                            target:self action:@selector(onClose)];
-    UIBarButtonItem *copy  = [[UIBarButtonItem alloc] initWithTitle:@"复制"
-                                                             style:UIBarButtonItemStylePlain
-                                                            target:self action:@selector(onCopy)];
-    self.navigationItem.leftBarButtonItem = close;
-    self.navigationItem.rightBarButtonItems = @[copy,
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStyleDone
+                                        target:self action:@selector(onClose)];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithTitle:@"复制" style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(onCopy)],
         [[UIBarButtonItem alloc] initWithTitle:@"刷新" style:UIBarButtonItemStylePlain
                                         target:self action:@selector(onRefresh)]];
+}
+
+- (UIView *)swRow:(TTFeat)f {
+    NSString *sub = [NSString stringWithFormat:@"%s%@", kFeat[f].desc,
+                     kFeat[f].risky ? @"（实验）" : @""];
+    return SwitchRow(FName(f), sub, FeatOn(f), f, self, @selector(onFeat:));
 }
 
 - (UIView *)buildFuncPage {
@@ -764,16 +957,28 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     sv.alwaysBounceVertical = YES;
     sv.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIView *featCard = Card(@"增强功能", @[
-        SwitchRow(@"去广告", @"拦掉开屏/插屏的展示调用", FeatureEnabled(FAd),
-                  self, @selector(onAd:)),
-        SwitchRow(@"防撤回", @"当前只记录入口，不拦截（实验中）", FeatureEnabled(FRevoke),
-                  self, @selector(onRev:)),
-        SwitchRow(@"版本伪装", @"把 Bundle 版本号改成目标值", FeatOn(kSpoofKey, NO),
-                  self, @selector(onSpoof:)),
+    UIView *adCard = Card(@"广告与推广", @[
+        [self swRow:FeatSplash],
+        [self swRow:FeatInter],
+        [self swRow:FeatReward],
+        [self swRow:FeatRoomAd],
+    ]);
+    UIView *msgCard = Card(@"消息", @[
+        [self swRow:FeatRecall],
+        [self swRow:FeatRevoke],
+    ]);
+    UIView *roomCard = Card(@"房间视觉", @[
+        [self swRow:FeatGift],
+    ]);
+    UIView *globalCard = Card(@"全局", @[
+        [self swRow:FeatBadge],
+        [self swRow:FeatDark],
+        [self swRow:FeatLight],
+        [self swRow:FeatSpoof],
     ]);
     UIView *opsCard = Card(@"维护", @[
-        ButtonRow(@"重新扫描全部类（会重建 hook）", self, @selector(onRescan)),
+        ButtonRow(@"重新安装全部 hook", self, @selector(onRescan)),
+        ButtonRow(@"全部关闭（急停）", self, @selector(onAllOff)),
         ButtonRow(@"清空崩溃日志", self, @selector(onClearCrash)),
         ButtonRow(@"复制完整日志", self, @selector(onCopy)),
     ]);
@@ -782,7 +987,8 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     _stat.numberOfLines = 0;
     UIView *statCard = Card(@"状态", @[_stat]);
 
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[featCard, opsCard, statCard]];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:
+        @[adCard, msgCard, roomCard, globalCard, opsCard, statCard]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -802,11 +1008,31 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     UIView *v = [UIView new];
     v.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _logSeg = [[UISegmentedControl alloc] initWithItems:@[@"全部", @"核心", @"扫描", @"广告", @"撤回", @"崩溃"]];
-    _logSeg.selectedSegmentIndex = 0;
-    _logSeg.translatesAutoresizingMaskIntoConstraints = NO;
-    [_logSeg addTarget:self action:@selector(onLogSeg:) forControlEvents:UIControlEventValueChanged];
-    [v addSubview:_logSeg];
+    _chipBar = [UIScrollView new];
+    _chipBar.showsHorizontalScrollIndicator = NO;
+    _chipBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [v addSubview:_chipBar];
+
+    UIStackView *row = [UIStackView new];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 8;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [_chipBar addSubview:row];
+
+    NSMutableArray *items = [NSMutableArray array];
+    for (NSInteger i = 0; i < ChCount; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:ChName((TTLogCh)i) forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+        b.tag = i;
+        b.layer.cornerRadius = 12;
+        b.layer.cornerCurve = kCACornerCurveContinuous;
+        b.contentEdgeInsets = UIEdgeInsetsMake(4, 10, 4, 10);
+        [b addTarget:self action:@selector(onChip:) forControlEvents:UIControlEventTouchUpInside];
+        [items addObject:b];
+        [_chips addObject:b];
+    }
+    for (UIButton *b in items) [row addArrangedSubview:b];
 
     _tv = [UITextView new];
     _tv.editable = NO;
@@ -821,17 +1047,32 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     [v addSubview:_tv];
 
     [NSLayoutConstraint activateConstraints:@[
-        [_logSeg.topAnchor constraintEqualToAnchor:v.topAnchor constant:4],
-        [_logSeg.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:16],
-        [_logSeg.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-16],
-        [_logSeg.heightAnchor constraintEqualToConstant:30],
+        [_chipBar.topAnchor constraintEqualToAnchor:v.topAnchor constant:4],
+        [_chipBar.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:16],
+        [_chipBar.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-16],
+        [_chipBar.heightAnchor constraintEqualToConstant:32],
 
-        [_tv.topAnchor constraintEqualToAnchor:_logSeg.bottomAnchor constant:8],
+        [row.topAnchor constraintEqualToAnchor:_chipBar.topAnchor],
+        [row.leadingAnchor constraintEqualToAnchor:_chipBar.leadingAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:_chipBar.trailingAnchor],
+        [row.heightAnchor constraintEqualToAnchor:_chipBar.heightAnchor],
+
+        [_tv.topAnchor constraintEqualToAnchor:_chipBar.bottomAnchor constant:8],
         [_tv.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:16],
         [_tv.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-16],
         [_tv.bottomAnchor constraintEqualToAnchor:v.bottomAnchor constant:-12],
     ]];
+    [self updateChips];
     return v;
+}
+
+- (void)updateChips {
+    for (UIButton *b in _chips) {
+        BOOL on = ((TTLogCh)b.tag == _filter);
+        b.backgroundColor = on ? BrandBlue() : [UIColor tertiarySystemGroupedBackgroundColor];
+        [b setTitleColor:on ? [UIColor whiteColor] : [UIColor labelColor]
+                forState:UIControlStateNormal];
+    }
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -846,21 +1087,14 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     if (!funcPage) [self refreshLogText];
 }
 
-- (void)onLogSeg:(UISegmentedControl *)s {
-    _logFilter = s.selectedSegmentIndex;
+- (void)onChip:(UIButton *)b {
+    _filter = (TTLogCh)b.tag;
+    [self updateChips];
     [self refreshLogText];
 }
 
 - (void)refreshLogText {
-    NSString *t = nil;
-    switch (_logFilter) {
-        case 0: t = FullReport(); break;
-        case 1: t = FeatureReport(FCore, 60); break;
-        case 2: t = FeatureReport(FScan, 40); break;
-        case 3: t = FeatureReport(FAd, 50); break;
-        case 4: t = FeatureReport(FRevoke, 50); break;
-        default: t = CrashSection(); break;
-    }
+    NSString *t = (_filter == ChCrash) ? CrashSection() : ChReport(_filter, 60);
     _tv.text = t ?: @"";
     _tv.contentOffset = CGPointZero;
 }
@@ -868,43 +1102,54 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 - (void)onRefresh {
     [self refreshLogText];
     if (_stat) {
-        _stat.text = [NSString stringWithFormat:
-            @"总类 %lu · 跳过 Swift %lu · 已检查 %lu\n广告 hook %lu/%lu · 撤回 hook %lu/%lu\n拦截状态：去广告 %@ · 防撤回 %@",
-            (unsigned long)gClassTotal, (unsigned long)gSwiftSkipped, (unsigned long)gClassScanned,
-            (unsigned long)gAdHook, (unsigned long)gAdCand,
-            (unsigned long)gRevHook, (unsigned long)gRevCand,
-            FeatureEnabled(FAd) ? @"开" : @"关",
-            FeatureEnabled(FRevoke) ? @"开" : @"关"];
+        NSMutableString *m = [NSMutableString string];
+        [m appendFormat:@"已装 hook %lu · 跳过 %lu\n", (unsigned long)gHookOK, (unsigned long)gHookMiss];
+        for (int i = 0; i < FeatCount; i++) {
+            [m appendFormat:@"%@ %@(%lu)  ", FName((TTFeat)i),
+                gFeat[i] ? @"开" : @"关", (unsigned long)gFeatHook[i]];
+            if ((i % 2) == 1) [m appendString:@"\n"];
+        }
+        _stat.text = m;
     }
 }
 
-- (void)onAd:(UISwitch *)s {
-    FeatSet(kAdKey, s.isOn);
-    TLog(FCore, @"去广告被切到 %@", s.isOn ? @"开" : @"关");
+- (void)onFeat:(UISwitch *)s {
+    TTFeat f = (TTFeat)s.tag;
+    if (f < 0 || f >= FeatCount) return;
+    BOOL on = s.isOn;
+
+    // 深色 / 浅色 互斥
+    if (f == FeatDark && on && FeatOn(FeatLight)) {
+        FeatSet(FeatLight, NO);
+    }
+    if (f == FeatLight && on && FeatOn(FeatDark)) {
+        FeatSet(FeatDark, NO);
+    }
+
+    FeatSet(f, on);
+    TLog(kFeat[f].ch, @"%@ 切到 %@", FName(f), on ? @"开" : @"关");
+
+    if (f == FeatDark || f == FeatLight) {
+        ApplyTheme();
+    }
     [self onRefresh];
 }
 
-- (void)onRev:(UISwitch *)s {
-    FeatSet(kRevKey, s.isOn);
-    TLog(FCore, @"防撤回被切到 %@（本版仍只记录）", s.isOn ? @"开" : @"关");
-    [self onRefresh];
-}
-
-- (void)onSpoof:(UISwitch *)s {
-    FeatSet(kSpoofKey, s.isOn);
-    TLog(FCore, @"版本伪装被切到 %@", s.isOn ? @"开" : @"关");
-    [self onRefresh];
+- (void)onAllOff {
+    for (int i = 0; i < FeatCount; i++) FeatSet((TTFeat)i, NO);
+    ApplyTheme();
+    TLog(ChCore, @"已全部关闭（急停）");
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)onRescan {
-    FeatSet(kScanOff, NO);
-    gSafeMode = NO;
-    gAdHook = gRevHook = 0;
-    if (gSeenMethods) [gSeenMethods removeAllObjects];
-    TLog(FScan, @"手动重新扫描…");
+    gHookOK = gHookMiss = 0;
+    for (int i = 0; i < FeatCount; i++) gFeatHook[i] = 0;
+    if (gInstalled) [gInstalled removeAllObjects];
+    TLog(ChScan, @"手动重新安装…");
     [self onRefresh];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        ScanAndHook();
+        InstallAllHooks();
         dispatch_async(dispatch_get_main_queue(), ^{ [self onRefresh]; });
     });
 }
@@ -912,13 +1157,13 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 - (void)onClearCrash {
     [[NSFileManager defaultManager] removeItemAtPath:CrashLogPath() error:NULL];
     gCrashFd = open(CrashLogPathC(), O_WRONLY | O_CREAT | O_APPEND, 0644);
-    TLog(FCore, @"崩溃日志已清空");
+    TLog(ChCrash, @"崩溃日志已清空");
     [self onRefresh];
 }
 
 - (void)onCopy {
     [UIPasteboard generalPasteboard].string = FullReport();
-    TLog(FCore, @"完整日志已复制到剪贴板");
+    TLog(ChCore, @"完整日志已复制到剪贴板");
 }
 
 - (void)onClose {
@@ -926,6 +1171,8 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 }
 
 @end
+
+#pragma mark - 面板手势
 
 static UIWindow *TopWindow(void) {
     UIWindow *best = nil;
@@ -965,8 +1212,9 @@ static UIWindow *TopWindow(void) {
         lp.cancelsTouchesInView = NO;
         lp.delegate = self;
         [w addGestureRecognizer:lp];
-        TLog(FCore, @"面板手势已挂在窗口 %@", NSStringFromClass([w class]));
+        TLog(ChCore, @"面板手势已挂在窗口 %@", NSStringFromClass([w class]));
     }
+    ApplyTheme();
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g
@@ -979,14 +1227,14 @@ static UIWindow *TopWindow(void) {
     @try {
         UIViewController *root = TopWindow().rootViewController;
         while (root.presentedViewController) root = root.presentedViewController;
-        if (!root) { TLog(FCore, @"面板打开失败：没有 rootViewController"); return; }
+        if (!root) { TLog(ChCore, @"面板打开失败：没有 rootViewController"); return; }
         UINavigationController *nav =
             [[UINavigationController alloc] initWithRootViewController:[TTSPanelVC new]];
         nav.modalPresentationStyle = UIModalPresentationPageSheet;
         [root presentViewController:nav animated:YES completion:nil];
-        TLog(FCore, @"面板已打开");
+        TLog(ChCore, @"面板已打开");
     } @catch (NSException *e) {
-        TLog(FCore, @"面板打开异常 %@", e.reason);
+        TLog(ChCore, @"面板打开异常 %@", e.reason);
     }
 }
 
@@ -994,18 +1242,20 @@ static UIWindow *TopWindow(void) {
 
 #pragma mark - 入口
 
+static const NSInteger kBuildNo = 13;
+
 __attribute__((constructor)) static void TTVInit(void) {
     @autoreleasepool {
         gT0 = CFAbsoluteTimeGetCurrent();
         InstallCrashCatcher();
+        FeatLoad();
 
-        // 版本升级：清掉上一次自愈留下的「停扫描」标记，让新版本正常跑一次
         NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
-        NSInteger build = [u integerForKey:kBuildKey];
+        NSInteger build = [u integerForKey:@"ttvc_build"];
         if (build != kBuildNo) {
-            [u setInteger:kBuildNo forKey:kBuildKey];
-            [u setBool:NO forKey:kScanOff];
+            [u setInteger:kBuildNo forKey:@"ttvc_build"];
             [u synchronize];
+            TLog(ChCore, @"首次运行 v%ld，功能开关已载入", (long)kBuildNo);
         }
 
         Dl_info info;
@@ -1013,40 +1263,35 @@ __attribute__((constructor)) static void TTVInit(void) {
         if (dladdr((const void *)&TTVInit, &info) && info.dli_fname) {
             selfPath = [NSString stringWithUTF8String:info.dli_fname];
         }
-        TLog(FCore, @"模块已加载 v12：%@", selfPath);
-        TLog(FCore, @"宿主 %@ %@(%@)，系统 %@",
+        TLog(ChCore, @"模块已加载 v%ld：%@", (long)kBuildNo, selfPath);
+        TLog(ChCore, @"宿主 %@ %@(%@)，系统 %@",
              [[NSBundle mainBundle] bundleIdentifier],
              [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
              [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"],
              [UIDevice currentDevice].systemVersion);
-        TLog(FCore, @"开关：去广告 %@ · 防撤回 %@ · 伪装 %@ · 崩溃日志 %@",
-             FeatureEnabled(FAd) ? @"开" : @"关",
-             FeatureEnabled(FRevoke) ? @"开" : @"关",
-             FeatOn(kSpoofKey, NO) ? @"开" : @"关",
-             CrashLogPath());
 
-        @try { InstallSpoof(); } @catch (NSException *e) { TLog(FSpoof, @"安装异常 %@", e.reason); }
+        NSMutableString *st = [NSMutableString string];
+        for (int i = 0; i < FeatCount; i++)
+            [st appendFormat:@"%@=%@ ", FName((TTFeat)i), gFeat[i] ? @"开" : @"关"];
+        TLog(ChCore, @"开关状态：%@", st);
+        TLog(ChCore, @"崩溃日志：%@", CrashLogPath());
+
+        @try { InstallSpoof(); } @catch (NSException *e) { TLog(ChSpoof, @"安装异常 %@", e.reason); }
 
         BOOL suspect = CrashGuard();
         if (suspect) {
-            gSafeMode = YES;
-            FeatSet(kScanOff, YES);
-            TLog(FCore, @"上次 25 秒内异常退出，本次安全模式：不自动扫描");
-            TLog(FCore, @"去「功能 - 重新扫描」手动再试；崩溃原因见「日志 - 崩溃」");
-        } else if (FeatOn(kScanOff, NO)) {
-            gSafeMode = YES;
-            TLog(FCore, @"扫描被上次的自愈关闭，去「功能 - 重新扫描」重新开启");
+            TLog(ChCore, @"上次 25 秒内异常退出，本次先不装 hook，可去面板重新安装");
         } else {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                @try { ScanAndHook(); } @catch (NSException *e) { TLog(FScan, @"扫描异常 %@", e.reason); }
+                @try { InstallAllHooks(); }
+                @catch (NSException *e) { TLog(ChScan, @"安装异常 %@", e.reason); }
             });
         }
 
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidFinishLaunchingNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
+                        object:nil queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
             for (NSNumber *d in @[@2.0, @4.0, @9.0]) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -1059,8 +1304,7 @@ __attribute__((constructor)) static void TTVInit(void) {
 
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidBecomeActiveNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
+                        object:nil queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
             @try { [[TTSPanelHook shared] attach]; } @catch (NSException *e) {}
         }];
