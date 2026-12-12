@@ -2835,7 +2835,7 @@ static void HidePanel(void);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
-    UILabel *title = RowLabel(@"TT 增强 v18", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    UILabel *title = RowLabel(@"TT 增强 v19", 17, UIFontWeightSemibold, [UIColor labelColor]);
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:title];
 
@@ -2873,11 +2873,18 @@ static void HidePanel(void);
     _seg.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_seg];
 
-    _pageFunc = [self buildFuncPage];
-    _pageFake = [self buildFakePage];
-    _pageLook = [self buildLookPage];
-    _pageWallet = [self buildWalletPage];
-    _pageLog  = [self buildLogPage];
+    // v19：五个页面各自兜异常。以前任何一页构建时抛异常都会直接把整个 App 带走，
+    // 表现就是「长按后面板一出来就崩」。现在单页失败只少一页，面板照样能用。
+    @try { _pageFunc = [self buildFuncPage]; }
+    @catch (NSException *e) { TLog(ChCrash, @"功能页构建失败：%@", e.reason); _pageFunc = [UIView new]; }
+    @try { _pageFake = [self buildFakePage]; }
+    @catch (NSException *e) { TLog(ChCrash, @"伪装页构建失败：%@", e.reason); _pageFake = [UIView new]; }
+    @try { _pageLook = [self buildLookPage]; }
+    @catch (NSException *e) { TLog(ChCrash, @"外观页构建失败：%@", e.reason); _pageLook = [UIView new]; }
+    @try { _pageWallet = [self buildWalletPage]; }
+    @catch (NSException *e) { TLog(ChCrash, @"钱包页构建失败：%@", e.reason); _pageWallet = [UIView new]; }
+    @try { _pageLog  = [self buildLogPage]; }
+    @catch (NSException *e) { TLog(ChCrash, @"日志页构建失败：%@", e.reason); _pageLog = [UIView new]; }
     [self.view addSubview:_pageFunc];
     [self.view addSubview:_pageFake];
     [self.view addSubview:_pageLook];
@@ -2927,10 +2934,12 @@ static void HidePanel(void);
     _pageWallet.hidden = YES;
     _pageLog.hidden = YES;
 
-    [self refreshFakeRows];
-    [self refreshLookRows];
-    [self refreshWalletRows];
-    dispatch_async(dispatch_get_main_queue(), ^{ [self onRefresh]; });
+    @try { [self refreshFakeRows]; } @catch (NSException *e) { TLog(ChCrash, @"伪装页刷新失败：%@", e.reason); }
+    @try { [self refreshLookRows]; } @catch (NSException *e) { TLog(ChCrash, @"外观页刷新失败：%@", e.reason); }
+    @try { [self refreshWalletRows]; } @catch (NSException *e) { TLog(ChCrash, @"钱包页刷新失败：%@", e.reason); }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try { [self onRefresh]; } @catch (NSException *e) { TLog(ChCrash, @"日志页刷新失败：%@", e.reason); }
+    });
 }
 
 - (void)onClose { HidePanel(); }
@@ -2944,15 +2953,8 @@ static void HidePanel(void);
     }
     if (g.state == UIGestureRecognizerStateEnded ||
         g.state == UIGestureRecognizerStateCancelled) {
-        if (dy > 110) {
-            HidePanel();
-        } else {
-            [UIView animateWithDuration:0.22 delay:0
-                                options:UIViewAnimationOptionCurveEaseOut
-                             animations:^{
-                self.view.transform = CGAffineTransformIdentity;
-            } completion:nil];
-        }
+        self.view.transform = CGAffineTransformIdentity;   // 不做回弹动画，直接归位
+        if (dy > 110) HidePanel();
     }
 }
 
@@ -3336,7 +3338,13 @@ static void HidePanel(void);
 
     if (!choices.count) {
         UITextField *tf = (UITextField *)[self.view viewWithTag:9002];
-        dispatch_async(dispatch_get_main_queue(), ^{ [tf becomeFirstResponder]; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // 面板窗口默认不抢 key（抢了会在关闭后把全局触摸卡死）。
+            // 只有要弹键盘时才让它临时变 key，关闭面板时 HidePanel 会把 key 还回去。
+            UIWindow *pw = self.view.window;
+            if (pw && ![pw isKeyWindow]) [pw makeKeyWindow];
+            [tf becomeFirstResponder];
+        });
     }
 }
 
@@ -3893,6 +3901,7 @@ static void HidePanel(void);
 }
 
 - (void)refreshWalletRows {
+  @try {
     UIScrollView *sv = (UIScrollView *)_pageWallet;
     if (![sv isKindOfClass:[UIScrollView class]]) return;
     UIStackView *stack = (UIStackView *)[sv viewWithTag:9200];
@@ -3956,6 +3965,9 @@ static void HidePanel(void);
                   self, @selector(onWalletSwitch:)),
         ButtonRow(@"刷新 HUD", self, @selector(onWalletRefreshHud)),
     ])];
+  } @catch (NSException *e) {
+      TLog(ChCrash, @"钱包页刷新异常：%@", e.reason);
+  }
 }
 
 - (void)onWalletEditCoin {
@@ -4148,97 +4160,93 @@ static void HidePanel(void);
 #pragma mark - 面板窗口
 
 static BOOL gPanelOpening;
-static BOOL gPanelClosing;
-static UIWindow *gPanelWinCached;   // v18：面板窗口只建一次，之后复用
-static BOOL gPressLive;             // v18：长按判定状态（定义在文件末尾的本地模块段）
+static UIWindow *gPanelWinCached;       // v19：面板窗口只建一次，之后复用
+static __weak UIWindow *gPrevKeyWin;    // v19：打开前的 key window，关闭时还回去
+static BOOL gPressLive;                 // 长按判定状态（与文件末尾同名 static 是同一变量）
 
+// v19 关键改动：面板「直接显示 / 直接隐藏」，不做任何位移动画，也绝不 makeKeyAndVisible。
+//
+// 前两版的崩溃 / 卡死根因：
+//   1. makeKeyAndVisible 把 key window 抢到面板上。面板一隐藏就没有 key window，
+//      App 全局收不到触摸（就是「卡死」），之后 UIKit 切场景/收键盘时直接崩。
+//   2. 用 transform 做滑入滑出，关闭后 transform 还停在屏外，
+//      下次复用窗口时先看见的是一块屏外视图 —— 表现就是「一闪就没」。
+// 现在：只 hidden = NO / YES，不抢 key，transform 恒为 identity，窗口不销毁。
 static void HidePanel(void) {
-    if (!gPanelWin || gPanelClosing) return;
+    if (!gPanelWin) return;
     UIWindow *w = gPanelWin;
-    UIViewController *vc = w.rootViewController;
-    gPanelClosing = YES;
-    CGFloat h = w.bounds.size.height > 0 ? w.bounds.size.height
-                                         : [UIScreen mainScreen].bounds.size.height;
-    // 向下滑出：跟打开时对称，关闭也是「慢慢」的，不是一瞬间消失。
-    // 注意不要先归零 transform：用户往下拖到一半松手时，会从当前位置继续滑，不会跳回顶部。
-    [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut
-                     animations:^{
-        vc.view.transform = CGAffineTransformMakeTranslation(0, h);
-    } completion:^(BOOL finished) {
+    gPanelWin = nil;
+    @try {
+        [w endEditing:YES];                     // 先收键盘，避免键盘窗口悬在隐藏的面板前面
+        UIViewController *vc = w.rootViewController;
+        if (vc.view) vc.view.transform = CGAffineTransformIdentity;
         w.hidden = YES;
-        // 关键：不销毁 rootViewController、不销毁窗口。
-        // 反复 alloc/释放 UIWindow 在 iOS 13+ 场景下很容易把主线程卡住，
-        // 这也是「点关闭后卡死」的主要来源。窗口留着，下次直接用。
-        gPanelWinCached = w;
-        gPanelWin = nil;
-        gPanelClosing = NO;
-        TLog(ChCore, @"面板已关闭（下滑收尾 · 窗口已缓存复用）");
-    }];
+    } @catch (NSException *e) {
+        TLog(ChCrash, @"面板隐藏异常：%@", e.reason);
+    }
+    gPanelWinCached = w;                        // 窗口留着复用，下次不重建
+    // 万一 key 被面板拿走（在弹层里点过输入框），把 key 还回房间窗口，
+    // 否则全局收不到触摸，看起来就是整个 App 卡死。
+    @try {
+        UIWindow *kw = gPrevKeyWin;
+        if (!kw || kw.isHidden || !kw.windowScene) {
+            kw = nil;
+            for (UIWindow *x in [UIApplication sharedApplication].windows) {
+                if (x == w || x.isHidden || !x.windowScene) continue;
+                if (!kw || x.windowLevel < kw.windowLevel) kw = x;
+            }
+        }
+        if (kw && ![kw isKeyWindow]) [kw makeKeyWindow];
+    } @catch (NSException *e) {}
+    TLog(ChCore, @"面板已关闭（无动画 · 窗口复用）");
 }
 
 static void ShowPanel(void) {
     if (gPanelWin || gPanelOpening) return;
     gPanelOpening = YES;
-
-    // 优先复用上次的窗口：不重建、不重设 rootViewController，开面板只走动画
     @try {
-        if (gPanelWinCached && gPanelWinCached.rootViewController) {
-            UIWindow *w = gPanelWinCached;
-            UIViewController *vc = w.rootViewController;
-            gPanelWin = w;
-            gPanelClosing = NO;
-            gPressLive = NO;
-            CGFloat h = w.bounds.size.height > 0 ? w.bounds.size.height
-                                                 : [UIScreen mainScreen].bounds.size.height;
-            vc.view.transform = CGAffineTransformMakeTranslation(0, h);
-            w.hidden = NO;
-            [w makeKeyAndVisible];
-            [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.92
-                  initialSpringVelocity:0.2 options:UIViewAnimationOptionCurveEaseOut
-                             animations:^{
-                vc.view.transform = CGAffineTransformIdentity;
-            } completion:nil];
-            TLog(ChCore, @"面板已复用窗口打开（不重建）");
-            gPanelOpening = NO;
-            return;
-        }
-    } @catch (NSException *e) {
-        TLog(ChCore, @"复用面板失败，改为重建：%@", e.reason);
-        gPanelWinCached = nil;
-        gPanelWin = nil;
-    }
-
-    @try {
+        // 键盘窗口层级比面板高，键盘还开着就会盖住面板下半截，看起来像点不动 → 先收键盘
+        [[UIApplication sharedApplication] sendAction:@selector(resignFirstResponder)
+                                                   to:nil from:nil forEvent:nil];
         UIWindow *key = KeyWin();
-        UIWindow *w = nil;
-        if (key.windowScene) w = [[UIWindow alloc] initWithWindowScene:key.windowScene];
-        else                 w = [[UIWindow alloc] init];
-        if (!w) { TLog(ChCore, @"面板打开失败：建窗口失败"); gPanelOpening = NO; return; }
+        UIWindowScene *scene = key.windowScene;
+        if (!scene) {
+            // KeyWin 有可能拿到系统键盘/状态栏这类没有 scene 的窗口，
+            // 这种情况下退回到 App 自己的任意一个 windowScene，否则建出来的窗口根本不会显示。
+            for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+                if ([sc isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)sc; break; }
+            }
+        }
 
-        w.frame = [UIScreen mainScreen].bounds;
-        // 关键修复：窗口层级压过房间自己的窗口，否则面板会被盖住且点不到
-        w.windowLevel = UIWindowLevelAlert + 50;
-        // 面板自己是不透明的，窗口不需要再加一层黑纱，否则滑入时黑纱先铺满会显得突兀
-        w.backgroundColor = [UIColor clearColor];
-        TTSPanelVC *vc = [TTSPanelVC new];
-        w.rootViewController = vc;
+        UIWindow *w = gPanelWinCached;
+        if (!(w && w.rootViewController && w.windowScene && w.windowScene == scene)) {
+            w = nil;
+            gPanelWinCached = nil;
+            if (scene) w = [[UIWindow alloc] initWithWindowScene:scene];
+            else       w = [[UIWindow alloc] init];
+            if (!w) { TLog(ChCore, @"面板打开失败：建窗口失败"); gPanelOpening = NO; return; }
+            w.frame = [UIScreen mainScreen].bounds;
+            // 层级压过房间窗口；用 Alert+50 而不是更高，避免和系统键盘/弹窗抢层级
+            w.windowLevel = UIWindowLevelAlert + 50;
+            w.backgroundColor = [UIColor clearColor];
+            w.rootViewController = [TTSPanelVC new];   // viewDidLoad 里的异常由外层 catch 兜住
+        }
+
+        gPrevKeyWin = key;
+        UIViewController *vc = w.rootViewController;
+        if (!vc.view) { TLog(ChCore, @"面板打开失败：视图为空"); gPanelOpening = NO; return; }
+
+        vc.view.transform = CGAffineTransformIdentity;   // 不做滑入：先归位再显示
+        w.hidden = NO;                                   // 直接出现，无动画
+        [w layoutIfNeeded];                              // 立刻完成一次布局，避免首帧空白
         gPanelWin = w;
         gPanelWinCached = w;
         gPressLive = NO;
-        // 打开动画：整块面板从屏幕底部滑到顶部，0.36 秒，带一点回弹
-        vc.view.transform = CGAffineTransformMakeTranslation(0, w.bounds.size.height);
-        w.hidden = NO;
-        [w makeKeyAndVisible];
-        [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.92
-              initialSpringVelocity:0.2 options:UIViewAnimationOptionCurveEaseOut
-                         animations:^{
-            vc.view.transform = CGAffineTransformIdentity;
-        } completion:nil];
-        gPanelClosing = NO;
-        TLog(ChCore, @"面板已打开（独立窗口 · level=%.0f）", w.windowLevel);
+        TLog(ChCore, @"面板已显示（直接显示 · 未抢 key · level=%.0f）", w.windowLevel);
     } @catch (NSException *e) {
-        TLog(ChCore, @"面板打开异常 %@", e.reason);
+        TLog(ChCrash, @"面板显示异常：%@", e.reason);
         gPanelWin = nil;
+        gPanelWinCached = nil;
     }
     gPanelOpening = NO;
 }
@@ -5253,16 +5261,26 @@ static void InstallSplashKill(void) {
 // 现在改成拦 -[UIWindow sendEvent:]，自己数时间，完全不动 TT 的手势链。
 
 static void (*gOrigWinSendEvent)(id, SEL, UIEvent *);
+static IMP  gOurWinImp;
 static uint64_t gPressGen;
 static CGPoint  gPressStart;
 static BOOL     gPressLive;
 
 static void TTVWindowSendEvent(id win, SEL cmd, UIEvent *ev) {
+    // 防自递归：万一被装了两次，gOrigWinSendEvent 会指向我们自己 → 无限递归直接崩。
+    // 这里用线程局部深度兜底，并且只在原始实现不是自己时才转交，绝不递归回自己。
+    static __thread int depth = 0;
+    if (depth > 2) {
+        if (gOrigWinSendEvent && (IMP)gOrigWinSendEvent != gOurWinImp)
+            gOrigWinSendEvent(win, cmd, ev);
+        return;
+    }
+    depth++;
     @try {
+        // 只在「面板没开 + 单指触摸事件」时计时，其余事件（按键、遥控、多指）直接放过
         BOOL ours = (gPanelWin && win == (id)gPanelWin);
-        if (ev && !ours) {
-            UITouch *t = nil;
-            for (UITouch *x in ev.allTouches) { t = x; break; }
+        if (!ours && ev && ev.type == UIEventTypeTouches && ev.allTouches.count == 1) {
+            UITouch *t = ev.allTouches.anyObject;
             if (t) {
                 UITouchPhase ph = t.phase;
                 if (ph == UITouchPhaseBegan) {
@@ -5273,7 +5291,8 @@ static void TTVWindowSendEvent(id win, SEL cmd, UIEvent *ev) {
                                    dispatch_get_main_queue(), ^{
                         if (gen == gPressGen && gPressLive && !gPanelWin && !gPanelOpening) {
                             gPressLive = NO;
-                            ShowPanel();
+                            // 再让一拍：绝不在事件派发栈里建窗口
+                            dispatch_async(dispatch_get_main_queue(), ^{ ShowPanel(); });
                         }
                     });
                 } else if (ph == UITouchPhaseMoved) {
@@ -5290,18 +5309,25 @@ static void TTVWindowSendEvent(id win, SEL cmd, UIEvent *ev) {
         }
     } @catch (NSException *e) {}
     if (gOrigWinSendEvent) gOrigWinSendEvent(win, cmd, ev);
+    depth--;
 }
 
 static void InstallWindowLongPress(void) {
+    // 幂等：装过就不再装。装两次会让原始实现指向自己，触摸进来就是无限递归。
+    static BOOL done = NO;
+    if (done) return;
     Class c = objc_getClass("UIWindow");
     if (!c) { gHookMiss++; return; }
     SEL s = sel_registerName("sendEvent:");
     Method m = class_getInstanceMethod(c, s);
     if (!m) { gHookMiss++; return; }
-    gOrigWinSendEvent = (void (*)(id, SEL, UIEvent *))method_getImplementation(m);
-    method_setImplementation(m, imp_implementationWithBlock(^(id win, UIEvent *ev) {
+    IMP ours = imp_implementationWithBlock(^(id win, UIEvent *ev) {
         TTVWindowSendEvent(win, s, ev);
-    }));
+    });
+    gOrigWinSendEvent = (void (*)(id, SEL, UIEvent *))method_getImplementation(m);
+    gOurWinImp = ours;
+    method_setImplementation(m, ours);
+    done = YES;
     gHookOK++;
     TLog(ChCore, @"长按改走窗口事件层（不再挂手势识别器）");
 }
