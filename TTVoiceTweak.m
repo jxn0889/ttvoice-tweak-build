@@ -797,6 +797,13 @@ static NSInteger KVInt(id obj, NSArray<NSString *> *keys) {
 
 #pragma mark - 只改本类自己实现的方法（绝不误改父类）
 
+// v20：下面这些的真实定义在文件后面，先在这里声明，避免「先用后定义」。
+static NSInteger gLookMember;
+static NSInteger LookMemberLv(void);
+static NSString *FmtNum(NSInteger v);
+static NSInteger WalletCoins(void);
+static NSInteger WalletDiamond(void);
+
 static BOOL OwnMethod(Class c, SEL sel, Method *out) {
     if (!c || !sel) return NO;
     unsigned int mc = 0;
