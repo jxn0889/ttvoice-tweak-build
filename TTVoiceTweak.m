@@ -157,7 +157,7 @@ static void HookOne(Class cls, SEL sel, BOOL isMeta, TTFeature feat, BOOL canBlo
     char sigChar = isMeta ? '+' : '-';
 
     switch (n) {
-        case 0:
+        case 0: {
             method_setImplementation(m, imp_implementationWithBlock(^(id s) {
                 gHits[feat]++;
                 BOOL cut = canCut && FeatLive(feat);
@@ -165,7 +165,8 @@ static void HookOne(Class cls, SEL sel, BOOL isMeta, TTFeature feat, BOOL canBlo
                 if (!cut) ((void (*)(id, SEL))orig)(s, sel);
             }));
             break;
-        case 1:
+        }
+        case 1: {
             method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1) {
                 gHits[feat]++;
                 BOOL cut = canCut && FeatLive(feat);
@@ -174,7 +175,8 @@ static void HookOne(Class cls, SEL sel, BOOL isMeta, TTFeature feat, BOOL canBlo
                 if (!cut) ((void (*)(id, SEL, id))orig)(s, sel, a1);
             }));
             break;
-        case 2:
+        }
+        case 2: {
             method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1, id a2) {
                 gHits[feat]++;
                 BOOL cut = canCut && FeatLive(feat);
@@ -184,7 +186,8 @@ static void HookOne(Class cls, SEL sel, BOOL isMeta, TTFeature feat, BOOL canBlo
                 if (!cut) ((void (*)(id, SEL, id, id))orig)(s, sel, a1, a2);
             }));
             break;
-        case 3:
+        }
+        case 3: {
             method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1, id a2, id a3) {
                 gHits[feat]++;
                 BOOL cut = canCut && FeatLive(feat);
@@ -192,7 +195,8 @@ static void HookOne(Class cls, SEL sel, BOOL isMeta, TTFeature feat, BOOL canBlo
                 if (!cut) ((void (*)(id, SEL, id, id, id))orig)(s, sel, a1, a2, a3);
             }));
             break;
-        default:
+        }
+        default: {
             method_setImplementation(m, imp_implementationWithBlock(^(id s, id a1, id a2, id a3, id a4) {
                 gHits[feat]++;
                 BOOL cut = canCut && FeatLive(feat);
@@ -200,6 +204,7 @@ static void HookOne(Class cls, SEL sel, BOOL isMeta, TTFeature feat, BOOL canBlo
                 if (!cut) ((void (*)(id, SEL, id, id, id, id))orig)(s, sel, a1, a2, a3, a4);
             }));
             break;
+        }
     }
     (*okCounter)++;
 }
@@ -457,7 +462,7 @@ static UIWindow *TopWindow(void) {
         BOOL has = NO;
         for (UIGestureRecognizer *g in w.gestureRecognizers) {
             if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
-                g.numberOfTouchesRequired == 1) { has = YES; break; }
+                ((UILongPressGestureRecognizer *)g).numberOfTouchesRequired == 1) { has = YES; break; }
         }
         if (has) continue;
         UILongPressGestureRecognizer *lp =
