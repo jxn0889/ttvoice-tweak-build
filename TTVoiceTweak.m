@@ -5955,11 +5955,21 @@ static BOOL TTRoomNativeArrive(NSDictionary *d) {
     }
 }
 
-// 麦位上的人：官方要多少个就给多少个，多出来的用缓存观众补，头像昵称都是真人
+// 麦位上的人：官方要多少个就给多少个，多出来的用缓存观众补，头像昵称都是真人。
+// 两道保险：① 满了 8 个就不动（TT 的房间最多 8 个麦位，多给会越界）；
+//           ② 0.5 秒内重复调用直接复用上次的结果，别每次布局都克隆一遍对象。
+static NSTimeInterval gInjectAt;
+static NSArray *gInjectOut;
+static BOOL gInjectLogged;
+
 static NSArray *TTVInjectMembers(NSArray *orig) {
     if (![orig isKindOfClass:[NSArray class]]) return orig;
     if (!gArrived.count) return orig;
-    if (orig.count == 0 || orig.count >= 8) return orig;   // 没空位就不动，避免越界
+    if (orig.count == 0 || orig.count >= 8) return orig;
+
+    NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (gInjectOut && now - gInjectAt < 0.5) return gInjectOut;
+    gInjectAt = now;
 
     id tmpl = orig.firstObject;
     if (!tmpl) return orig;
@@ -5972,6 +5982,12 @@ static NSArray *TTVInjectMembers(NSArray *orig) {
         TTVSetUserFields(u, gArrived[i]);
         [out addObject:u];
         TTVKeep(u);
+    }
+    gInjectOut = out;
+    if (!gInjectLogged) {
+        gInjectLogged = YES;
+        TLog(ChStat, @"原生进房：麦位已接管（原 %lu 人 + 本地 %lu 人）",
+             (unsigned long)orig.count, (unsigned long)want);
     }
     return out;
 }
