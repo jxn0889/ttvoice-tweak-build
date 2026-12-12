@@ -54,6 +54,7 @@ typedef NS_ENUM(NSInteger, TTLogCh) {
     ChWelcome,    // 自动欢迎语
     ChEnterTip,   // 进场提示
     ChLook,       // 外观（会员 / 贵族 / 神秘人）
+    ChDress,      // 装扮 / 特别关心 / 背景 / 气泡
     ChCount
 };
 
@@ -80,6 +81,7 @@ static NSString *ChName(TTLogCh c) {
         case ChWelcome: return @"欢迎语";
         case ChEnterTip: return @"进场提示";
         case ChLook:   return @"外观";
+        case ChDress:  return @"装扮";
         default:       return @"其他";
     }
 }
@@ -98,6 +100,7 @@ static NSUInteger ChCap(TTLogCh c) {
         case ChBarrage: return 40;
         case ChBadge:  return 40;
         case ChLook:   return 40;
+        case ChDress:  return 40;
         default:       return 30;
     }
 }
@@ -165,6 +168,7 @@ typedef NS_ENUM(NSInteger, TTFeat) {
     FeatGiftStat,
     FeatPostFake,
     FeatProfileFake,
+    FeatDressFake,
     FeatCount
 };
 
@@ -181,21 +185,22 @@ static const FeatMeta kFeat[FeatCount] = {
     [FeatSplash] = {"ttvc_f_ad_splash", "开屏广告",   "拦住广告 SDK 的开屏展示调用",        YES, NO,  ChSplash},
     [FeatInter]  = {"ttvc_f_ad_inter",  "插屏广告",   "拦住插屏 / 全屏广告的展示调用",      YES, NO,  ChInter},
     [FeatReward] = {"ttvc_f_ad_reward", "激励视频",   "拦住激励视频展示，看广告领奖会失效", YES, NO,  ChReward},
-    [FeatRoomAd] = {"ttvc_f_room_ad",   "房间推广",   "跳过房间广告配置处理",              NO,  YES, ChRoomAd},
+    [FeatRoomAd] = {"ttvc_f_room_ad",   "房间推广",   "跳过房间广告配置处理",              NO,  NO,  ChRoomAd},
     [FeatRecall] = {"ttvc_f_recall",    "撤回留痕",   "只记录删除 / 撤回调用，不改行为",    YES, NO,  ChRecall},
-    [FeatRevoke] = {"ttvc_f_revoke",    "防撤回",     "拦住删除调用，消息留在本地",        NO,  YES, ChRevoke},
-    [FeatGift]   = {"ttvc_f_gift",      "礼物动画",   "礼物照收，动画视图隐藏",            NO,  YES, ChGift},
-    [FeatBadge]  = {"ttvc_f_badge",     "红点清零",   "徽标数字强制写 0",                  NO,  YES, ChBadge},
-    [FeatKeyword] = {"ttvc_f_keyword",  "关键词屏蔽", "含关键词的文本在本地显示为空",      NO,  YES, ChKeyword},
-    [FeatBarrage] = {"ttvc_f_barrage",  "弹幕增强",   "改写弹幕字号与颜色",                NO,  YES, ChBarrage},
-    [FeatDark]   = {"ttvc_f_dark",      "强制深色",   "所有窗口切 Dark 外观",              NO,  YES, ChTheme},
-    [FeatLight]  = {"ttvc_f_light",     "强制浅色",   "所有窗口切 Light 外观",             NO,  YES, ChTheme},
-    [FeatSpoof]  = {"ttvc_f_spoof",     "版本伪装",   "Bundle 版本号改成目标值",           NO,  YES, ChSpoof},
-    [FeatEnterHide] = {"ttvc_f_enter_hide", "隐藏进场提示", "房间公屏不再显示谁进了房间",     NO,  YES, ChEnterTip},
-    [FeatWelcome]   = {"ttvc_f_welcome",    "自动欢迎语",   "有人进房时自动发一句欢迎",        NO,  YES, ChWelcome},
-    [FeatGiftStat]  = {"ttvc_f_gift_stat",  "礼物统计浮窗", "房间内悬浮显示礼物数与贡献榜",    NO,  YES, ChStat},
+    [FeatRevoke] = {"ttvc_f_revoke",    "防撤回",     "拦住删除调用，消息留在本地",        NO,  NO,  ChRevoke},
+    [FeatGift]   = {"ttvc_f_gift",      "礼物动画",   "礼物照收，动画视图隐藏",            NO,  NO,  ChGift},
+    [FeatBadge]  = {"ttvc_f_badge",     "红点清零",   "徽标数字强制写 0",                  NO,  NO,  ChBadge},
+    [FeatKeyword] = {"ttvc_f_keyword",  "关键词屏蔽", "含关键词的文本在本地显示为空",      NO,  NO,  ChKeyword},
+    [FeatBarrage] = {"ttvc_f_barrage",  "弹幕增强",   "改写弹幕字号与颜色",                NO,  NO,  ChBarrage},
+    [FeatDark]   = {"ttvc_f_dark",      "强制深色",   "所有窗口切 Dark 外观",              NO,  NO,  ChTheme},
+    [FeatLight]  = {"ttvc_f_light",     "强制浅色",   "所有窗口切 Light 外观",             NO,  NO,  ChTheme},
+    [FeatSpoof]  = {"ttvc_f_spoof",     "版本伪装",   "Bundle 版本号改成目标值",           NO,  NO,  ChSpoof},
+    [FeatEnterHide] = {"ttvc_f_enter_hide", "隐藏进场提示", "房间公屏不再显示谁进了房间",     NO,  NO,  ChEnterTip},
+    [FeatWelcome]   = {"ttvc_f_welcome",    "自动欢迎语",   "有人进房时自动发一句欢迎",        NO,  NO,  ChWelcome},
+    [FeatGiftStat]  = {"ttvc_f_gift_stat",  "礼物统计浮窗", "房间内悬浮显示礼物数与贡献榜",    NO,  NO,  ChStat},
     [FeatPostFake]  = {"ttvc_f_post_fake",  "帖子数字伪装", "点赞/分享/评论/浏览改成自定义数", NO,  NO,  ChPost},
     [FeatProfileFake] = {"ttvc_f_prof_fake", "主页数据伪装", "粉丝/关注/动态/获赞/等级/会员",   NO,  NO,  ChProfile},
+    [FeatDressFake]   = {"ttvc_f_dress_fake", "装扮与关心",  "房间装扮/特别关心/聊天背景/气泡", NO,  NO,  ChDress},
 };
 
 static BOOL gFeat[FeatCount];
@@ -643,12 +648,18 @@ static const FakeMeta kFake[] = {
     {"ttvc_fake_likes",   "获赞数",       0, NO,  FeatProfileFake, "我的主页 / 个人卡"},
     {"ttvc_fake_visitors","看过我的人数", 0, NO,  FeatProfileFake, "「XX 人看过我」那个数字"},
     {"ttvc_fake_newvis",  "未读访客数",   0, NO,  FeatProfileFake, "没看过的那部分（新访客）"},
-    {"ttvc_fake_level",   "成长等级",     0, NO,  FeatProfileFake, "等级徽章"},
-    {"ttvc_fake_rich",    "财富等级",     0, NO,  FeatProfileFake, "财富展示位"},
-    {"ttvc_fake_charm",   "魅力等级",     0, NO,  FeatProfileFake, "魅力展示位"},
-    {"ttvc_fake_vip",     "会员等级",     0, NO,  FeatProfileFake, "会员 / 贵族标识位"},
-    {"ttvc_fake_nick",    "昵称",         0, YES, FeatProfileFake, "留空 = 不改"},
-    {"ttvc_fake_sign",    "个性签名",     0, YES, FeatProfileFake, "留空 = 不改"},
+    {"ttvc_fake_level",   "成长等级",    100, NO,  FeatProfileFake, "默认已设为最高等级"},
+    {"ttvc_fake_rich",    "财富等级",    100, NO,  FeatProfileFake, "默认已设为最高等级"},
+    {"ttvc_fake_charm",   "魅力等级",    100, NO,  FeatProfileFake, "默认已设为最高等级"},
+    {"ttvc_fake_vip",     "会员等级",      0, NO,  FeatProfileFake, "会员 / 贵族标识位"},
+    {"ttvc_fake_msgcount","广场消息数",    0, NO,  FeatProfileFake, "右上角消息入口的数字，0 = 不伪装"},
+    {"ttvc_fake_nick",    "昵称",          0, YES, FeatProfileFake, "留空 = 不改"},
+    {"ttvc_fake_sign",    "个性签名",      0, YES, FeatProfileFake, "留空 = 不改"},
+    {"ttvc_fake_id",      "TT号 / ID",     0, YES, FeatProfileFake, "主页显示的用户 ID，留空 = 不改"},
+    {"ttvc_fake_dress",   "房间装扮 ID",  -1, NO,  FeatDressFake,   "填 1 以上生效，-1 = 不伪装"},
+    {"ttvc_fake_care",    "特别关心",     -1, NO,  FeatDressFake,   "填 1 = 显示特别关心标识"},
+    {"ttvc_fake_chatbg",  "聊天背景 ID",  -1, NO,  FeatDressFake,   "填 1 以上生效，-1 = 不伪装"},
+    {"ttvc_fake_bubble",  "聊天气泡 ID",  -1, NO,  FeatDressFake,   "填 1 以上生效，-1 = 不伪装"},
 };
 static const int kFakeCount = (int)(sizeof(kFake) / sizeof(kFake[0]));
 
@@ -676,6 +687,15 @@ static void FakeInitDefaults(void) {
             // v16：数字默认值统一改成 0，方便直接往上改；旧版本残留的大数字一次性归零
             [u setObject:@(kFake[i].def) forKey:k];
         }
+    }
+    if (ver < 3) {
+        // v17：账号等级默认最高（用户可在面板改回任意值）
+        for (NSString *k in @[@"ttvc_fake_level", @"ttvc_fake_rich", @"ttvc_fake_charm"]) {
+            if ([u objectForKey:k] == nil || [[u objectForKey:k] integerValue] == 0) {
+                [u setObject:@(100) forKey:k];
+            }
+        }
+        [u setInteger:3 forKey:@"ttvc_fake_ver"];
     }
     if (ver < 2) [u setInteger:2 forKey:@"ttvc_fake_ver"];
     [u synchronize];
@@ -711,6 +731,30 @@ static void FakeSetStr(NSString *key, NSString *v) {
 }
 
 static void ApplyStatVisible(void);
+
+/// 功能页「配置恢复」：只重置功能开关，不碰伪装数据
+static void ResetFeatConfig(void) {
+    for (int i = 0; i < FeatCount; i++) FeatSet((TTFeat)i, kFeat[i].defOn);
+    TLog(ChCore, @"功能配置已恢复默认（伪装数据未动）");
+}
+
+/// 伪装页「配置恢复」：只重置伪装数据 + 外观数据，不碰功能开关
+static void ResetFakeConfig(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    for (int i = 0; i < kFakeCount; i++) [u removeObjectForKey:FakeKey(i)];
+    for (NSString *k in @[@"ttvc_look_member", @"ttvc_look_noble",
+                          @"ttvc_look_noble_value", @"ttvc_look_noble_days",
+                          @"ttvc_look_noble_bottom", @"ttvc_look_mystery",
+                          @"ttvc_look_mystery_level", @"ttvc_look_chip", @"ttvc_look_card"]) {
+        [u removeObjectForKey:k];
+    }
+    // 重置后等级按新默认（最高）写回
+    [u setInteger:0 forKey:@"ttvc_fake_ver"];
+    [u synchronize];
+    FakeInitDefaults();
+    LookLoad();
+    TLog(ChCore, @"伪装配置已恢复默认（功能开关未动）");
+}
 
 #pragma mark - 安全取值（对面是 protobuf / Swift 对象，一律包 @try）
 
@@ -793,6 +837,72 @@ static void InstallFakeU32(Class c, const char *selName, NSString *key, TTFeat f
     gFeatHook[feat]++;
 }
 
+/// 数字伪装（仅正数生效）：装扮 ID 这类 0 表示「未穿戴」，不能当成要覆盖的值
+static void InstallFakeU32Pos(Class c, const char *selName, NSString *key, TTFeat feat) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+
+    NSString *cn = [NSString stringWithUTF8String:class_getName(c)] ?: @"?";
+    NSString *sn = [NSString stringWithUTF8String:selName] ?: @"?";
+    if (MethodTaken(m, [NSString stringWithFormat:@"-[%@ %@] → 装扮伪装", cn, sn])) return;
+
+    IMP orig = method_getImplementation(m);
+    NSString *k = [key copy];
+    method_setImplementation(m, imp_implementationWithBlock(^unsigned int(id self) {
+        if (FeatOn(feat)) {
+            NSInteger v = FakeInt(k);
+            if (v > 0) return (unsigned int)v;
+        }
+        return ((unsigned int (*)(id, SEL))orig)(self, sel);
+    }));
+    gHookOK++;
+    gFeatHook[feat]++;
+}
+
+/// BOOL 伪装（带一个参数）
+static void InstallFakeBoolArg(Class c, const char *selName, NSString *key, TTFeat feat) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+
+    NSString *cn = [NSString stringWithUTF8String:class_getName(c)] ?: @"?";
+    NSString *sn = [NSString stringWithUTF8String:selName] ?: @"?";
+    if (MethodTaken(m, [NSString stringWithFormat:@"-[%@ %@] → 状态伪装", cn, sn])) return;
+
+    IMP orig = method_getImplementation(m);
+    NSString *k = [key copy];
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, uint64_t a1) {
+        if (FeatOn(feat) && FakeInt(k) > 0) return YES;
+        return ((BOOL (*)(id, SEL, uint64_t))orig)(self, sel, a1);
+    }));
+    gHookOK++;
+    gFeatHook[feat]++;
+}
+
+/// BOOL 伪装（无参）
+static void InstallFakeBoolNoArg(Class c, const char *selName, NSString *key, TTFeat feat) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+
+    NSString *cn = [NSString stringWithUTF8String:class_getName(c)] ?: @"?";
+    NSString *sn = [NSString stringWithUTF8String:selName] ?: @"?";
+    if (MethodTaken(m, [NSString stringWithFormat:@"-[%@ %@] → 状态伪装", cn, sn])) return;
+
+    IMP orig = method_getImplementation(m);
+    NSString *k = [key copy];
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self) {
+        if (FeatOn(feat) && FakeInt(k) > 0) return YES;
+        return ((BOOL (*)(id, SEL))orig)(self, sel);
+    }));
+    gHookOK++;
+    gFeatHook[feat]++;
+}
+
 /// 文本伪装
 static void InstallFakeStr(Class c, const char *selName, NSString *key, TTFeat feat) {
     if (!c || !selName) { gHookMiss++; return; }
@@ -859,6 +969,9 @@ static void InstallFakeHooks(void) {
         InstallFakeU32(u, "vipLevel",       @"ttvc_fake_vip",    FeatProfileFake);
         InstallFakeStr(u, "nickName",       @"ttvc_fake_nick",   FeatProfileFake);
         InstallFakeStr(u, "signature",      @"ttvc_fake_sign",   FeatProfileFake);
+        // TT号 / ID：account 是唯一账号，displayAccount 是主页展示用的那个
+        InstallFakeStr(u, "account",        @"ttvc_fake_id",     FeatProfileFake);
+        InstallFakeStr(u, "displayAccount", @"ttvc_fake_id",     FeatProfileFake);
     } else {
         gHookMiss++;
         TLog(ChProfile, @"没有 TTUGCUserInfo，主页伪装装不上");
@@ -1093,6 +1206,13 @@ static BOOL      gLookCard;          // 贵族卡浮层
 static BOOL      gLookTextOn;        // 文本替换总闸（热路径用）
 static NSInteger gFakeVisitors = -2; // 看过我的人数
 static NSInteger gFakeNewVis = -2;   // 未读访客
+static NSInteger gFakeMsgCount = -2; // 广场右上角消息数
+static NSInteger gFakeDress = -2;    // 房间装扮
+static NSInteger gFakeChatBg = -2;   // 聊天背景
+static NSInteger gFakeBubble = -2;   // 聊天气泡
+static NSInteger gFakeCare = -2;     // 特别关心
+static NSString *gFakeID;            // TT号 / ID
+static IMP gOrigImageNamed;          // 原始 +[UIImage imageNamed:]
 static NSUInteger gLookTextHits;
 
 static void LookSetInt(NSString *key, NSInteger v) {
@@ -1123,8 +1243,15 @@ static void LookLoad(void) {
     gLookCard = [u boolForKey:@"ttvc_look_card"];
     gFakeVisitors = FakeInt(@"ttvc_fake_visitors");
     gFakeNewVis = FakeInt(@"ttvc_fake_newvis");
+    gFakeMsgCount = FakeInt(@"ttvc_fake_msgcount");
+    gFakeDress = FakeInt(@"ttvc_fake_dress");
+    gFakeChatBg = FakeInt(@"ttvc_fake_chatbg");
+    gFakeBubble = FakeInt(@"ttvc_fake_bubble");
+    gFakeCare = FakeInt(@"ttvc_fake_care");
+    gFakeID = FakeStr(@"ttvc_fake_id");
     gLookTextOn = (gLookMember > 0) || (gLookNoble > 0) || gLookMystery || gLookChip || gLookCard
-                  || (gFeat[FeatProfileFake] && gFakeVisitors >= 0);
+                  || (gFeat[FeatProfileFake] && (gFakeVisitors >= 0 || gFakeMsgCount >= 0 || gFakeID.length > 0))
+                  || (gFeat[FeatDressFake]);
 }
 
 static NSString *LookNobleTitle(NSInteger lv) {
@@ -1215,21 +1342,38 @@ static UIImage *LookBadge(NSString *title, NSInteger style) {
     return img;
 }
 
+/// 直接调用原始的 +[UIImage imageNamed:]，避开我们自己的替换钩子（否则会无限递归）
+static UIImage *LookRealImage(NSString *name) {
+    if (!name.length || !gOrigImageNamed) return nil;
+    @try {
+        return ((id (*)(id, SEL, NSString *))gOrigImageNamed)([UIImage class],
+                                                              @selector(imageNamed:), name);
+    } @catch (NSException *e) { return nil; }
+}
+
+// 全部用 TT 自己的图：超级玩家 ic_profile_superplayer_lv8，SVIP img_personal_info_vip_lv8_s，
+// 贵族 noble_1..noble_9，神秘人 ic_mysterymen_medal。取不到才退回本地绘制。
 static UIImage *LookMemberImage(void) {
-    if (gLookMember == TTMemberSuperPlayer) return LookBadge(@"超级玩家", 1);
-    if (gLookMember == TTMemberSVIP)        return LookBadge(@"SVIP", 2);
-    if (gLookMember == TTMemberYearSVIP)    return LookBadge(@"SVIP·年费", 3);
-    return nil;
+    if (gLookMember <= 0) return nil;
+    if (gLookMember == TTMemberSuperPlayer) {
+        UIImage *i = LookRealImage(@"ic_profile_superplayer_lv8");
+        return i ?: LookBadge(@"超级玩家", 1);
+    }
+    UIImage *i = LookRealImage(@"img_personal_info_vip_lv8_s");
+    if (i) return i;
+    return LookBadge((gLookMember == TTMemberYearSVIP ? @"年费SVIP" : @"SVIP"), 2);
 }
 
 static UIImage *LookNobleImage(void) {
     if (gLookNoble <= 0) return nil;
-    return LookBadge(LookNobleTitle(gLookNoble), 4);
+    UIImage *i = LookRealImage([NSString stringWithFormat:@"noble_%ld", (long)gLookNoble]);
+    return i ?: LookBadge(LookNobleTitle(gLookNoble), 4);
 }
 
 static UIImage *LookMysteryImage(void) {
     if (!gLookMystery) return nil;
-    return LookBadge(@"神秘人", 5);
+    UIImage *i = LookRealImage(@"ic_mysterymen_medal");
+    return i ?: LookBadge(@"神秘人", 5);
 }
 
 /// 文本替换：只认非常具体的文案，避免误伤别的倒计时 / 数字
@@ -1254,8 +1398,20 @@ static NSString *LookRewriteText(NSString *text) {
         unichar c = [text characterAtIndex:k];
         if (c >= '0' && c <= '9') { hasDigit = YES; break; }
     }
+
+    // 广场右上角消息角标：TT 的未读数就是 "99+" 这种形态，只认「数字+加号」，不会误伤别的数字
+    if (gFeat[FeatProfileFake] && gFakeMsgCount >= 0 && hasDigit &&
+        [text hasSuffix:@"+"] && text.length <= 4) {
+        BOOL pure = YES;
+        for (NSUInteger k = 0; k + 1 < text.length; k++) {
+            unichar c = [text characterAtIndex:k];
+            if (c < '0' || c > '9') { pure = NO; break; }
+        }
+        if (pure) return [NSString stringWithFormat:@"%ld", (long)gFakeMsgCount];
+    }
+
     if (gFeat[FeatProfileFake] && gFakeVisitors >= 0 &&
-        ([text containsString:@"看过我"] || ([text containsString:@"访客"] && hasDigit))) {
+        ([text containsString:@"看过"] || ([text containsString:@"访客"] && hasDigit))) {
         NSInteger nv = (gFakeNewVis >= 0) ? gFakeNewVis : 0;
         if ([text containsString:@"新"] || [text containsString:@"未读"]) {
             return [NSString stringWithFormat:@"%ld 位新访客", (long)nv];
@@ -1402,27 +1558,38 @@ static void ApplyLookVisible(void) {
 
 #pragma mark 外观 hook：图片替换 + 状态位
 
-static IMP gOrigImageNamed;
 static NSUInteger gImgSwapHits;
 
 static id TTVImageNamed(id self, SEL _cmd, NSString *name) {
+    // 这里不是「用自己画的图盖掉 TT 的图」，而是把 TT 的图标名换成 TT 自己的另一张图：
+    // 未开通 → 已开通、低等级 → 目标等级。这样主页、房间、公屏上原本该显示图标的位置
+    // 会显示真正的会员/贵族图标，尺寸与样式跟原生完全一致。
     if (gLookTextOn && name.length && name.length < 64) {
         NSString *n = [name lowercaseString];
-        UIImage *img = nil;
-        if ([n containsString:@"svip"] && (gLookMember == TTMemberSVIP || gLookMember == TTMemberYearSVIP)) {
-            img = LookMemberImage();
-        } else if (([n containsString:@"superplayer"] || [n containsString:@"super_player"] ||
-                    [n containsString:@"sp_level"] || [n containsString:@"sp_icon"]) && gLookMember >= 1) {
-            img = LookMemberImage();
-        } else if (([n containsString:@"noble"] || [n containsString:@"nobil"]) && gLookNoble > 0) {
-            img = LookNobleImage();
-        } else if (([n containsString:@"mystery"] || [n containsString:@"ukw"]) && gLookMystery) {
-            img = LookMysteryImage();
+        NSString *target = nil;
+
+        if (gLookMember >= 1 &&
+            ([n containsString:@"superplayer"] || [n containsString:@"super_player"])) {
+            target = (gLookMember == TTMemberSuperPlayer) ? @"ic_profile_superplayer_lv8"
+                                                          : @"img_personal_info_vip_lv8_s";
+        } else if (gLookMember >= 2 && [n containsString:@"vip_lv"]) {
+            target = @"img_personal_info_vip_lv8_s";
+        } else if (gLookNoble > 0 && [n containsString:@"noble"]) {
+            NSInteger lv = gLookNoble > 9 ? 9 : gLookNoble;
+            target = [n containsString:@"big_noble"]
+                        ? [NSString stringWithFormat:@"big_noble_%ld", (long)lv]
+                        : [NSString stringWithFormat:@"noble_%ld", (long)lv];
+        } else if (gLookMystery && [n containsString:@"mystery"] && [n containsString:@"no"]) {
+            target = @"ic_mysterymen_medal";
         }
-        if (img) {
-            gImgSwapHits++;
-            if (gImgSwapHits <= 12) TLog(ChLook, @"替换图标 %@", name);
-            return img;
+
+        if (target.length && ![target.lowercaseString isEqualToString:n]) {
+            UIImage *img = LookRealImage(target);
+            if (img) {
+                gImgSwapHits++;
+                if (gImgSwapHits <= 16) TLog(ChLook, @"图标 %@ → %@", name, target);
+                return img;
+            }
         }
     }
     return ((id (*)(id, SEL, NSString *))gOrigImageNamed)(self, _cmd, name);
@@ -1754,9 +1921,47 @@ static void InstallGiftHooks(void) {
     }
 }
 
+static void (*gOrigBadgeSet)(id, SEL, long long, id);
+
+static BOOL BadgeKeyIsMessage(id key) {
+    NSString *k = nil;
+    @try {
+        k = [key isKindOfClass:[NSString class]] ? (NSString *)key : [key description];
+    } @catch (NSException *e) { return NO; }
+    if (!k.length) return NO;
+    NSString *l = [k lowercaseString];
+    return [l containsString:@"msg"] || [l containsString:@"message"] ||
+           [l containsString:@"unread"] || [l containsString:@"im"] ||
+           [l containsString:@"chat"] || [l containsString:@"notice"];
+}
+
+static void TTVBadgeSet(id self, SEL _cmd, long long num, id key) {
+    // 广场右上角的消息数：自定义值优先
+    if (FeatOn(FeatProfileFake) && gFakeMsgCount >= 0 && BadgeKeyIsMessage(key)) {
+        if (gOrigBadgeSet) gOrigBadgeSet(self, _cmd, (long long)gFakeMsgCount, key);
+        static NSUInteger msgSwap;
+        if (msgSwap++ < 12) {
+            TLog(ChBadge, @"消息数 → %ld（key=%@）", (long)gFakeMsgCount, key);
+        }
+        return;
+    }
+    if (FeatOn(FeatBadge)) {
+        if (gOrigBadgeSet) gOrigBadgeSet(self, _cmd, 0, key);
+        return;
+    }
+    if (gOrigBadgeSet) gOrigBadgeSet(self, _cmd, num, key);
+}
+
 static void InstallBadgeHooks(void) {
     Class bc = objc_getClass("TTBadgeCenter");
-    HookMethod(bc, sel_registerName("setBadgeNumber:forKey:"), NO, FeatBadge, YES, "badge");
+    SEL bsel = sel_registerName("setBadgeNumber:forKey:");
+    Method bm = NULL;
+    if (bc && OwnMethod(bc, bsel, &bm) && !MethodTaken(bm, @"-[TTBadgeCenter setBadgeNumber:forKey:] → 红点/消息数")) {
+        gOrigBadgeSet = (IMP)method_getImplementation(bm);
+        method_setImplementation(bm, (IMP)TTVBadgeSet);
+        gHookOK++;
+        gFeatHook[FeatBadge]++;
+    } else if (!bc) gHookMiss++;
 
     // 第二层：节点级清零，防止某个入口绕过 Center 直接写节点
     Class node = objc_getClass("TTBadgeNode");
@@ -1802,64 +2007,192 @@ static void SaveKeywords(NSArray<NSString *> *list) {
 
 static NSUInteger gKeywordHits;
 
-static void TTVSetText(id self, SEL _cmd, NSString *text) {
-    // 热路径：私聊/公屏每次刷新都会走这里，必须最先做最便宜的判断，
-    // 命中才写日志且限量，否则房间会被刷日志拖到卡死。
-    if (gLookTextOn && text.length && text.length <= 40) {
-        @try {
-            UIView *lv = (UIView *)self;
-            if (!(gPanelWin && lv.window == gPanelWin)) {
-                NSString *t2 = LookRewriteText(text);
-                if (t2 && t2 != text) {
-                    if (gLookTextHits < 20) {
-                        gLookTextHits++;
-                        TLog(ChLook, @"文案 %@ → %@", text, t2);
-                    }
-                    text = t2;
-                }
-            }
-        } @catch (NSException *e) {}
-    }
-    if (!gFeat[FeatKeyword] || gKeywordsCount == 0 || text.length == 0 || text.length > 300) {
-        if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
-        return;
-    }
-    // 自己面板里的文字不参与屏蔽（否则状态行会被自己吃掉）
+static BOOL IsOursView(id self) {
     @try {
         UIView *lv = (UIView *)self;
-        UIWindow *w = lv ? lv.window : nil;
-        if (w && (w == gPanelWin || (gStatView && [lv isDescendantOfView:gStatView]))) {
-            if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
-            return;
+        if (!lv) return YES;
+        if (gPanelWin && lv.window == gPanelWin) return YES;
+        if (gStatView && [lv isDescendantOfView:gStatView]) return YES;
+        if (gLookBar && [lv isDescendantOfView:gLookBar]) return YES;
+    } @catch (NSException *e) { return YES; }
+    return NO;
+}
+
+/// 所有文本控件（UILabel / YYLabel / UITextView）共用的改写入口。
+/// 主页用的是 YYLabel（富文本异步渲染），只 hook UILabel 的话主页数字永远改不到，
+/// 这就是「主页访客数不显示、点进二级页才显示」的真正原因。
+static NSString *TTVRewriteTextFor(id self, NSString *text) {
+    if (!gLookTextOn || text.length == 0 || text.length > 40) return text;
+    if (IsOursView(self)) return text;
+    @try {
+        UIView *lv = (UIView *)self;
+        // 主页 / 个人页的 ID 位：TT 自己给控件设了 accessibilityIdentifier（idUserId 等）
+        if (gFakeID.length && gFeat[FeatProfileFake] && [lv isKindOfClass:[UIView class]]) {
+            NSString *ident = lv.accessibilityIdentifier;
+            if (ident.length && [ident containsString:@"UserId"]) return gFakeID;
         }
     } @catch (NSException *e) {}
+    @try {
+        NSString *t2 = LookRewriteText(text);
+        if (t2 && t2 != text) {
+            if (gLookTextHits < 20) {
+                gLookTextHits++;
+                TLog(ChLook, @"文案 %@ → %@", text, t2);
+            }
+            return t2;
+        }
+    } @catch (NSException *e) {}
+    return text;
+}
 
+/// 关键词过滤：命中返回 @""（调用方据此显示空白）
+static NSString *TTVKeywordFilter(id self, NSString *text) {
+    if (!gFeat[FeatKeyword] || gKeywordsCount == 0 || text.length == 0 || text.length > 300) {
+        return text;
+    }
+    if (IsOursView(self)) return text;
     for (NSString *kw in gKeywords) {
         if (!kw.length) continue;
         BOOL hit = NO;
         @try { hit = [text containsString:kw]; } @catch (NSException *e) { hit = NO; }
         if (!hit) continue;
-
         gKeywordHits++;
         if (gKeywordHits <= 25) {
             TLog(ChKeyword, @"屏蔽：%@", text.length > 60 ? [text substringToIndex:60] : text);
         }
-        if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, @"");
-        return;
+        return @"";
     }
+    return text;
+}
+
+static void TTVSetText(id self, SEL _cmd, NSString *text) {
+    // 热路径：私聊/公屏每次刷新都会走这里，必须最先做最便宜的判断，
+    // 命中才写日志且限量，否则房间会被刷日志拖到卡死。
+    text = TTVRewriteTextFor(self, text);
+    text = TTVKeywordFilter(self, text);
     if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
+}
+
+static void (*gOrigYYSetText)(id, SEL, NSString *);
+static void TTVYYSetText(id self, SEL _cmd, NSString *text) {
+    if (gLookTextOn || gFeat[FeatKeyword]) {
+        text = TTVRewriteTextFor(self, text);
+        text = TTVKeywordFilter(self, text);
+    }
+    if (gOrigYYSetText) gOrigYYSetText(self, _cmd, text);
+}
+
+static void (*gOrigLabelSetAttr)(id, SEL, NSAttributedString *);
+static void (*gOrigYYSetAttr)(id, SEL, NSAttributedString *);
+
+static void TTVSetAttrCommon(id self, SEL _cmd, NSAttributedString *as, void (*orig)(id, SEL, NSAttributedString *)) {
+    NSAttributedString *out = as;
+    if ((gLookTextOn || gFeat[FeatKeyword]) && [as isKindOfClass:[NSAttributedString class]] && as.length) {
+        NSString *s = as.string;
+        NSString *n = TTVRewriteTextFor(self, s);
+        n = TTVKeywordFilter(self, n);
+        if (![n isEqualToString:s]) {
+            @try {
+                NSMutableAttributedString *m = [as mutableCopy];
+                [m replaceCharactersInRange:NSMakeRange(0, m.length) withString:n];
+                out = m;
+            } @catch (NSException *e) { out = as; }
+        }
+    }
+    if (orig) orig(self, _cmd, out);
+}
+
+static void TTVSetAttrLabel(id self, SEL _cmd, NSAttributedString *as) {
+    TTVSetAttrCommon(self, _cmd, as, gOrigLabelSetAttr);
+}
+static void TTVSetAttrYY(id self, SEL _cmd, NSAttributedString *as) {
+    TTVSetAttrCommon(self, _cmd, as, gOrigYYSetAttr);
 }
 
 static void InstallKeywordHooks(void) {
     LoadKeywords();
+
     Method m = class_getInstanceMethod([UILabel class], @selector(setText:));
-    if (!m) { gHookMiss++; return; }
-    gOrigLabelSetText = (void *)method_getImplementation(m);
-    method_setImplementation(m, (IMP)TTVSetText);
-    gHookOK++;
-    gFeatHook[FeatKeyword]++;
-    TLog(ChScan, @"已装 -[UILabel setText:] → 关键词屏蔽（当前词表 %lu 个）",
+    if (m) {
+        gOrigLabelSetText = (void *)method_getImplementation(m);
+        method_setImplementation(m, (IMP)TTVSetText);
+        gHookOK++;
+        gFeatHook[FeatKeyword]++;
+    } else gHookMiss++;
+
+    // 富文本：主页 / 个人卡的很多数字是 attributedText 拼出来的
+    Method ma = class_getInstanceMethod([UILabel class], @selector(setAttributedText:));
+    if (ma) {
+        gOrigLabelSetAttr = (void *)method_getImplementation(ma);
+        method_setImplementation(ma, (IMP)TTVSetAttrLabel);
+        gHookOK++;
+    } else gHookMiss++;
+
+    // YYLabel：TT 的动态流、主页头部、公屏都用它渲染
+    Class yl = objc_getClass("YYLabel");
+    if (yl) {
+        Method my = class_getInstanceMethod(yl, @selector(setText:));
+        if (my) {
+            gOrigYYSetText = (void *)method_getImplementation(my);
+            method_setImplementation(my, (IMP)TTVYYSetText);
+            gHookOK++;
+        } else gHookMiss++;
+
+        Method myc = class_getInstanceMethod(yl, @selector(setAttributedText:));
+        if (myc) {
+            gOrigYYSetAttr = (void *)method_getImplementation(myc);
+            method_setImplementation(myc, (IMP)TTVSetAttrYY);
+            gHookOK++;
+        } else gHookMiss++;
+    } else gHookMiss += 2;
+
+    TLog(ChScan, @"已装文本钩子：UILabel / 富文本 / YYLabel（词表 %lu 个）",
          (unsigned long)gKeywords.count);
+}
+
+#pragma mark - 装扮 / 特别关心
+
+static void InstallDressHooks(void) {
+    // 聊天背景
+    Class bg = objc_getClass("TTChatBackgroundInfo");
+    if (bg) InstallFakeU32Pos(bg, "dressId", @"ttvc_fake_chatbg", FeatDressFake);
+    else gHookMiss++;
+
+    // 房间装扮：dressId + isUse（未使用改成使用中）
+    Class rd = objc_getClass("TTRoomBackgroundDressInfo");
+    if (rd) {
+        InstallFakeU32Pos(rd, "dressId", @"ttvc_fake_dress", FeatDressFake);
+        SEL sel = sel_registerName("isUse");
+        Method m = NULL;
+        if (OwnMethod(rd, sel, &m) && !MethodTaken(m, @"-[TTRoomBackgroundDressInfo isUse] → 装扮")) {
+            IMP orig = method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self) {
+                if (FeatOn(FeatDressFake) && FakeInt(@"ttvc_fake_dress") > 0) return YES;
+                return ((BOOL (*)(id, SEL))orig)(self, sel);
+            }));
+            gHookOK++;
+            gFeatHook[FeatDressFake]++;
+        }
+    } else gHookMiss++;
+
+    Class sp = objc_getClass("TTSuperPlayer");
+    if (sp) {
+        InstallFakeU32Pos(sp, "msgBubbleDressId", @"ttvc_fake_bubble", FeatDressFake);
+        InstallFakeBoolArg(sp, "isSpecialConcern:", @"ttvc_fake_care", FeatDressFake);
+    } else gHookMiss += 2;
+
+    // 会话列表 / 联系人列表上的「特别关心」标记
+    InstallFakeBoolNoArg(objc_getClass("ConversationCell"), "isSpecialConcern", @"ttvc_fake_care", FeatDressFake);
+    InstallFakeBoolNoArg(objc_getClass("ContactListCell"), "isSpecialConcern", @"ttvc_fake_care", FeatDressFake);
+    InstallFakeBoolArg(objc_getClass("IMHomeViewController"), "isSpecialConcernConversation:",
+                       @"ttvc_fake_care", FeatDressFake);
+
+    TLog(ChDress, @"装扮 hook：房间=%@ · 关心=%@ · 背景=%@ · 气泡=%@（已装 %lu）",
+         FakeInt(@"ttvc_fake_dress") > 0 ? @"开" : @"关",
+         FakeInt(@"ttvc_fake_care") > 0 ? @"开" : @"关",
+         FakeInt(@"ttvc_fake_chatbg") > 0 ? @"开" : @"关",
+         FakeInt(@"ttvc_fake_bubble") > 0 ? @"开" : @"关",
+         (unsigned long)gFeatHook[FeatDressFake]);
 }
 
 #pragma mark - 弹幕
@@ -1981,6 +2314,7 @@ static void InstallAllHooks(void) {
         @try { InstallBadgeHooks(); }    @catch (NSException *e) { TLog(ChScan, @"红点 hook 异常 %@", e.reason); }
         @try { InstallRoomAdHooks(); }   @catch (NSException *e) { TLog(ChScan, @"房间广告 hook 异常 %@", e.reason); }
         @try { InstallLookHooks(); }     @catch (NSException *e) { TLog(ChScan, @"外观 hook 异常 %@", e.reason); }
+        @try { InstallDressHooks(); }    @catch (NSException *e) { TLog(ChScan, @"装扮 hook 异常 %@", e.reason); }
         @try { InstallKeywordHooks(); }  @catch (NSException *e) { TLog(ChScan, @"关键词 hook 异常 %@", e.reason); }
         @try { InstallBarrageHooks(); }  @catch (NSException *e) { TLog(ChScan, @"弹幕 hook 异常 %@", e.reason); }
         @try { InstallAdHooks(); }       @catch (NSException *e) { TLog(ChScan, @"广告 hook 异常 %@", e.reason); }
@@ -2088,7 +2422,7 @@ static NSString *StatusSection(void) {
 
 static NSString *FullReport(void) {
     NSMutableString *s = [NSMutableString string];
-    [s appendString:@"TT 增强 v16 · 多功能版\n"];
+    [s appendString:@"TT 增强 v17 · 多功能版\n"];
     [s appendFormat:@"宿主 %@ %@(%@)\n", [[NSBundle mainBundle] bundleIdentifier],
         gRealShort, gRealBuild];
     [s appendString:StatusSection()];
@@ -2245,6 +2579,24 @@ static void HidePanel(void);
     NSMutableArray<UIButton *> *_chips;
     NSMutableArray<UIButton *> *_fakeBtns;
     NSMutableDictionary<NSNumber *, UIButton *> *_lookBtns;
+    NSLayoutConstraint *_headerTop;
+    BOOL _didLayoutOnce;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // 自定义窗口里 safeAreaInsets 有时是 0，顶栏会贴到屏幕最上沿把「关闭」压到刘海下面。
+    // 这里按实测安全区兜底：至少给 56pt 顶距，任何机型都点得到。
+    CGFloat safeTop = self.view.safeAreaInsets.top;
+    CGFloat want = MAX(safeTop + 8, 56);
+    if (fabs(_headerTop.constant - want) > 0.5) {
+        _headerTop.constant = want;
+    }
+    if (!_didLayoutOnce && self.view.bounds.size.height > 100) {
+        _didLayoutOnce = YES;
+        TLog(ChCore, @"面板布局：%.0fx%.0f · 安全区顶 %.0f · 顶栏 %.0f",
+             self.view.bounds.size.width, self.view.bounds.size.height, safeTop, want);
+    }
 }
 
 - (void)viewDidLoad {
@@ -2260,7 +2612,7 @@ static void HidePanel(void);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
-    UILabel *title = RowLabel(@"TT 增强 v16", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    UILabel *title = RowLabel(@"TT 增强 v17", 17, UIFontWeightSemibold, [UIColor labelColor]);
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:title];
 
@@ -2296,12 +2648,13 @@ static void HidePanel(void);
     [self.view addSubview:_pageLog];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    _headerTop = [header.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:56];
     NSMutableArray *cs = [NSMutableArray array];
     [cs addObjectsFromArray:@[
-        [header.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        _headerTop,
         [header.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
         [header.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-        [header.heightAnchor constraintEqualToConstant:44],
+        [header.heightAnchor constraintEqualToConstant:48],
 
         [title.leadingAnchor constraintEqualToAnchor:header.leadingAnchor constant:16],
         [title.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
@@ -2338,11 +2691,39 @@ static void HidePanel(void);
 
 - (void)onClose { HidePanel(); }
 
+- (void)onResetFeat {
+    ResetFeatConfig();
+    FeatLoad();
+    LookLoad();
+    ApplyTheme();
+    ApplyStatVisible();
+    ApplyLookVisible();
+    [self refreshFakeRows];
+    [self refreshLookRows];
+    [self closeSheet];
+    TLog(ChCore, @"功能配置已恢复默认");
+}
+
+- (void)onResetFake {
+    ResetFakeConfig();
+    [self refreshFakeRows];
+    [self refreshLookRows];
+    ApplyStatVisible();
+    ApplyLookVisible();
+    [self closeSheet];
+    TLog(ChCore, @"伪装配置已恢复默认");
+}
+
+- (void)onCopyRepo {
+    UIPasteboard *p = [UIPasteboard generalPasteboard];
+    p.string = @"https://github.com/jxn0889/ttvoice-tweak-build";
+    TLog(ChCore, @"仓库地址已复制");
+}
+
 - (UIView *)swRow:(TTFeat)f {
     // desc 是 C 字符串且含中文，必须用 stringWithUTF8String 转，直接 %s 会乱码
     NSString *desc = [NSString stringWithUTF8String:kFeat[f].desc] ?: @"";
-    NSString *sub = [NSString stringWithFormat:@"%@%@", desc,
-                     kFeat[f].risky ? @"（实验）" : @""];
+    NSString *sub = desc;
     return SwitchRow(FName(f), sub, FeatOn(f), f, self, @selector(onFeat:));
 }
 
@@ -2380,6 +2761,7 @@ static void HidePanel(void);
         [self swRow:FeatSpoof],
     ]);
     UIView *opsCard = Card(@"维护", @[
+        ButtonRow(@"配置恢复（只重置功能开关）", self, @selector(onResetFeat)),
         ButtonRow(@"重新安装全部 hook", self, @selector(onRescan)),
         ButtonRow(@"探测类名（定位界面用）", self, @selector(onProbe)),
         ButtonRow(@"全部关闭（急停）", self, @selector(onAllOff)),
@@ -2391,8 +2773,21 @@ static void HidePanel(void);
     _stat.numberOfLines = 0;
     UIView *statCard = Card(@"状态", @[_stat]);
 
+    UILabel *about1 = RowLabel(@"本插件由 bro浩 开发", 13.5, UIFontWeightSemibold,
+                               [UIColor labelColor]);
+    UILabel *about2 = RowLabel(@"源码已开源到 GitHub：github.com/jxn0889/ttvoice-tweak-build",
+                               11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+    about2.numberOfLines = 0;
+    UILabel *about3 = RowLabel(@"仅供学习研究，请勿用于商业或违规用途。", 11,
+                               UIFontWeightRegular, [UIColor tertiaryLabelColor]);
+    about3.numberOfLines = 0;
+    UIView *aboutCard = Card(@"关于", @[
+        about1, about2, about3,
+        ButtonRow(@"复制仓库地址", self, @selector(onCopyRepo)),
+    ]);
+
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:
-        @[adCard, msgCard, roomCard, globalCard, opsCard, statCard]];
+        @[adCard, msgCard, roomCard, globalCard, opsCard, statCard, aboutCard]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2474,20 +2869,29 @@ static void HidePanel(void);
     UIView *profCard = Card(@"我的主页 / 个人卡", @[
         [self fakeRow:4], [self fakeRow:5], [self fakeRow:6], [self fakeRow:7],
         [self fakeRow:8], [self fakeRow:9], [self fakeRow:10], [self fakeRow:11],
-        [self fakeRow:12], [self fakeRow:13],
+        [self fakeRow:12], [self fakeRow:13], [self fakeRow:14],
     ]);
-    UIView *textCard = Card(@"文本", @[
-        [self fakeRow:14], [self fakeRow:15],
+    UIView *textCard = Card(@"文本与 ID", @[
+        [self fakeRow:15], [self fakeRow:16], [self fakeRow:17],
+    ]);
+    UIView *dressCard = Card(@"装扮与特别关心", @[
+        [self swRow:FeatDressFake],
+        [self fakeRow:18], [self fakeRow:19], [self fakeRow:20], [self fakeRow:21],
     ]);
 
-    UILabel *note = RowLabel(@"点右边的数字直接改：默认都是 0，改成你要的数就行；填 -1 表示这一项不伪装。"
-                             @"所有数字只改本机显示，服务器和别人看到的仍是真实值。",
+    UILabel *note = RowLabel(@"点右边的数字直接改；填 -1 表示这一项不伪装。等级三项默认 100（最高）。"
+                             @"装扮 / 背景 / 气泡填 1 以上生效，0 或 -1 表示不改。"
+                             @"所有数据只改本机显示，服务器和别人看到的仍是真实值。",
                              11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     note.numberOfLines = 0;
     UIView *noteCard = Card(@"说明", @[note]);
 
+    UIView *resetCard = Card(@"维护", @[
+        ButtonRow(@"配置恢复（只重置伪装数据）", self, @selector(onResetFake)),
+    ]);
+
     UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:
-        @[master, postCard, profCard, textCard, noteCard]];
+        @[master, postCard, profCard, textCard, dressCard, resetCard, noteCard]];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 14;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2863,19 +3267,19 @@ static void HidePanel(void);
     sv.alwaysBounceVertical = YES;
     sv.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIView *memCard = Card(@"会员标识（本地）", @[
+    UIView *memCard = Card(@"会员标识（主页生效）", @[
         [self pickRow:2000 title:@"会员类型" sub:@"关闭 / 超级玩家 / SVIP / 年费 SVIP"],
-        SwitchRow(@"显示徽章浮层", @"屏幕左上角常驻显示所选标识", gLookChip, 3000,
-                  self, @selector(onLookSwitch:)),
+        SwitchRow(@"徽章浮层（兜底）", @"主页没渲染会员图标时，用 TT 原图在左上角补一个",
+                  gLookChip, 3000, self, @selector(onLookSwitch:)),
     ]);
 
-    UIView *nobleCard = Card(@"贵族特权（本地）", @[
-        [self pickRow:2001 title:@"贵族称号" sub:@"少爵 / 男爵 … 国王，选后显示该称号徽章"],
+    UIView *nobleCard = Card(@"贵族特权（主页生效）", @[
+        [self pickRow:2001 title:@"贵族称号" sub:@"少爵 / 男爵 … 国王，主页贵族入口显示已开通"],
         [self pickRow:2002 title:@"当前贵族值" sub:@"贵族界面底部数字"],
         [self pickRow:2003 title:@"剩余天数" sub:@"贵族界面剩余时间"],
         [self pickRow:2004 title:@"底部文案" sub:@"「暂未成为贵族」会替换成这句"],
-        SwitchRow(@"显示贵族卡", @"左上角显示称号 / 贵族值 / 剩余 / 状态", gLookCard, 3001,
-                  self, @selector(onLookSwitch:)),
+        SwitchRow(@"贵族卡浮层（兜底）", @"主页没渲染贵族卡时，左上角补一张",
+                  gLookCard, 3001, self, @selector(onLookSwitch:)),
     ]);
 
     UIView *mysCard = Card(@"神秘人特权（本地）", @[
@@ -2883,8 +3287,9 @@ static void HidePanel(void);
         [self pickRow:2006 title:@"神秘人等级" sub:@"身份卡上的等级数字"],
     ]);
 
-    UILabel *note = RowLabel(@"这里的图标和状态都是本机画的：别人看不到，也不会真的开通任何权益。"
-                             @"发消息、进房、送礼等操作仍然由服务器按真实身份校验。",
+    UILabel *note = RowLabel(@"图标全部用 TT 安装包自带的那套（超级玩家 lv8 / SVIP lv8 / noble_1~9 / "
+                             @"神秘人勋章），并把 TT 的“未开通”图标换成“已开通”，所以主页、个人卡、"
+                             @"房间公屏上显示的是原生图标，不是自己画的。别人看不到，权益也不会真的生效。",
                              11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     note.numberOfLines = 0;
     UIView *noteCard = Card(@"说明", @[note]);
@@ -3204,17 +3609,20 @@ static void HidePanel(void) {
     UIWindow *w = gPanelWin;
     UIViewController *vc = w.rootViewController;
     gPanelClosing = YES;
-    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn
+    CGFloat h = w.bounds.size.height > 0 ? w.bounds.size.height
+                                         : [UIScreen mainScreen].bounds.size.height;
+    // 向下滑出：跟打开时对称，关闭也是「慢慢」的，不是一瞬间消失
+    vc.view.transform = CGAffineTransformIdentity;
+    [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut
                      animations:^{
-        vc.view.transform = CGAffineTransformMakeScale(0.94, 0.94);
-        vc.view.alpha = 0.0;
+        vc.view.transform = CGAffineTransformMakeTranslation(0, h);
     } completion:^(BOOL finished) {
         w.hidden = YES;
         w.rootViewController = nil;
         gPanelWin = nil;
         gPanelClosing = NO;
         @try { [KeyWin() makeKeyWindow]; } @catch (NSException *e) {}
-        TLog(ChCore, @"面板已关闭（动画收尾）");
+        TLog(ChCore, @"面板已关闭（下滑收尾）");
     }];
 }
 
@@ -3231,19 +3639,18 @@ static void ShowPanel(void) {
         w.frame = [UIScreen mainScreen].bounds;
         // 关键修复：窗口层级压过房间自己的窗口，否则面板会被盖住且点不到
         w.windowLevel = UIWindowLevelAlert + 50;
-        w.backgroundColor = [UIColor colorWithWhite:0 alpha:0.55];
+        // 面板自己是不透明的，窗口不需要再加一层黑纱，否则滑入时黑纱先铺满会显得突兀
+        w.backgroundColor = [UIColor clearColor];
         TTSPanelVC *vc = [TTSPanelVC new];
         w.rootViewController = vc;
         gPanelWin = w;
-        // 打开动画：从 0.94 缩放淡入，避免「啪一下直接出现」
-        vc.view.alpha = 0.0;
-        vc.view.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        // 打开动画：整块面板从屏幕底部滑到顶部，0.36 秒，带一点回弹
+        vc.view.transform = CGAffineTransformMakeTranslation(0, w.bounds.size.height);
         w.hidden = NO;
         [w makeKeyAndVisible];
-        [UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.86
-              initialSpringVelocity:0.5 options:UIViewAnimationOptionCurveEaseOut
+        [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.92
+              initialSpringVelocity:0.2 options:UIViewAnimationOptionCurveEaseOut
                          animations:^{
-            vc.view.alpha = 1.0;
             vc.view.transform = CGAffineTransformIdentity;
         } completion:nil];
         gPanelClosing = NO;
@@ -3313,7 +3720,7 @@ static void ShowPanel(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 16;
+static const NSInteger kBuildNo = 17;
 
 __attribute__((constructor)) static void TTVInit(void) {
     @autoreleasepool {
