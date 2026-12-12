@@ -3005,6 +3005,7 @@ static NSString *WalletGuestStat(void);
 static BOOL      WalletStartGuests(NSInteger n);
 static void      WalletStopGuests(void);
 static BOOL      IsInVoiceRoom(void);   // v22：进房页与 GuestStart 都要用，先声明
+static void      TTVAvatarLoad(NSString *u, UIImageView *iv);   // 定义在「成员条头像」段
 static NSString *GuestLastError(void);
 
 static void      WalletClearGuests(void);
@@ -4334,6 +4335,26 @@ static void      GuestKickAll(void);
         ]];
     }
     [NSLayoutConstraint activateConstraints:cs];
+
+    // 有真实头像地址就显示头像，没有才用首字兜底
+    NSString *iconURL = d[@"a"];
+    if ([iconURL isKindOfClass:[NSString class]] && iconURL.length > 8) {
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectZero];
+        iv.contentMode = UIViewContentModeScaleAspectFill;
+        iv.clipsToBounds = YES;
+        iv.layer.cornerRadius = 17;
+        iv.backgroundColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+        iv.translatesAutoresizingMaskIntoConstraints = NO;
+        [row insertSubview:iv belowSubview:nm];
+        [NSLayoutConstraint activateConstraints:@[
+            [iv.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [iv.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [iv.widthAnchor constraintEqualToConstant:34],
+            [iv.heightAnchor constraintEqualToConstant:34],
+        ]];
+        av.hidden = YES;
+        TTVAvatarLoad(iconURL, iv);
+    }
     return row;
 }
 
@@ -4353,7 +4374,7 @@ static void      GuestKickAll(void);
     NSArray *arr = GuestArrivedAll();
 
     [stack addArrangedSubview:Card(@"TT 进房 · 只在本机", @[
-        RowLabel([NSString stringWithFormat:@"缓存 %lu 位 · 房里 %lu 位 · 目标 %ld 位",
+        RowLabel([NSString stringWithFormat:@"名单 %lu 位 · 房里 %lu 位 · 目标 %ld 位",
                   (unsigned long)cache.count, (unsigned long)arr.count,
                   (long)GuestTargetCount()],
                  15, UIFontWeightSemibold, [UIColor labelColor]),
@@ -4361,7 +4382,7 @@ static void      GuestKickAll(void);
                                  : @"当前不在语音房间 · 请先进入一个房间再开始",
                  12.5, UIFontWeightMedium,
                  IsInVoiceRoom() ? [UIColor systemGreenColor] : [UIColor systemOrangeColor]),
-        [self walletHint:@"进来的人全部来自你看过的真实主页缓存（自己的主页不算），随机挑、不重复、一个接一个进；到时间自动退出。头像昵称都来自那个人真实主页。全部走 TT 自己的公屏和麦位接口，不画任何浮层，也不发请求 —— 只是在你手机上看起来像真进来了。"],
+        [self walletHint:@"名单是空的。去广场点开别人的主页，右上角点「复制信息」，那个人才会进名单；点几个人就有几个人。进房时随机挑、不重复、一个接一个，到时间自动退出。头像昵称全部来自那个人真实主页，不编数据、不发请求，只是在你手机上看起来像真进来了。"],
         ButtonRow(@"设定进房人数…", self, @selector(onRoomSetCount)),
         ButtonRow([NSString stringWithFormat:@"停留 %ld 秒后自动退出…", (long)GuestStaySeconds()],
                   self, @selector(onRoomSetStay)),
@@ -4370,6 +4391,7 @@ static void      GuestKickAll(void);
         ButtonRow(@"开始进房", self, @selector(onRoomStart)),
         ButtonRow(@"停止进房", self, @selector(onRoomStop)),
         ButtonRow(@"清空房里的人", self, @selector(onRoomClear)),
+        ButtonRow(@"清空进房名单", self, @selector(onRoomClearList)),
     ])];
 
     NSMutableArray *rows = [NSMutableArray array];
@@ -4381,7 +4403,7 @@ static void      GuestKickAll(void);
 
     NSMutableArray *crows = [NSMutableArray array];
     if (!cache.count) {
-        [crows addObject:[self walletHint:@"缓存为空。先去广场点开几个别人的主页（停留两秒），再回来看这里。"]];
+        [crows addObject:[self walletHint:@"名单为空。去广场点开别人的主页，右上角有个「复制信息」按钮，点一下这个人就会出现在这里。"]];
     }
     NSUInteger shown = MIN(cache.count, (NSUInteger)40);
     for (NSUInteger i = 0; i < shown; i++) [crows addObject:[self guestRow:cache[i] arrived:NO]];
@@ -4390,7 +4412,7 @@ static void      GuestKickAll(void);
             @"还有 %lu 位没展示（共 %lu 位，进房时会全部参与随机）",
             (unsigned long)(cache.count - 40), (unsigned long)cache.count]]];
     }
-    [stack addArrangedSubview:Card(@"看过的真实用户（缓存）", crows)];
+    [stack addArrangedSubview:Card(@"已复制的人（进房名单）", crows)];
   } @catch (NSException *e) {
       TLog(ChCrash, @"进房页刷新异常：%@", e.reason);
   }
@@ -4445,6 +4467,11 @@ static void      GuestKickAll(void);
 
 - (void)onRoomClear {
     GuestKickAll();
+    [self refreshRoomRows];
+}
+
+- (void)onRoomClearList {
+    WalletClearCache();
     [self refreshRoomRows];
 }
 
@@ -4828,7 +4855,8 @@ static void ShowPanel(void) {
 
 #define V18_COIN_KEY   @"ttvc_wallet_coin"
 #define V18_DIAM_KEY   @"ttvc_wallet_diamond"
-#define V18_GUEST_KEY  @"ttvc_guest_cache"
+#define V18_GUEST_KEY  @"ttvc_guest_cache"      // v22~v24 的自动缓存（已废弃，首次运行就删）
+#define V25_COPY_KEY   @"ttvc_copy_pool"        // v25：只存你亲手「复制信息」的人
 #define V18_WALLET_VER @"ttvc_wallet_ver"
 
 // ---------------------------------------------------------------- 数字格式
@@ -5158,7 +5186,7 @@ static void GuestCacheLoad(void) {
     if (gGuestMap) return;
     gGuestMap = [NSMutableDictionary dictionary];
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
-    id raw = [u objectForKey:V18_GUEST_KEY];
+    id raw = [u objectForKey:V25_COPY_KEY];
     if ([raw isKindOfClass:[NSArray class]]) {
         for (id d in (NSArray *)raw) {
             if (![d isKindOfClass:[NSDictionary class]]) continue;
@@ -5176,7 +5204,7 @@ static void GuestCacheSave(void) {
     for (NSDictionary *d in gGuestMap.allValues) [arr addObject:d];
     while ((NSInteger)arr.count > 400) [arr removeObjectAtIndex:0];
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
-    [u setObject:arr forKey:V18_GUEST_KEY];
+    [u setObject:arr forKey:V25_COPY_KEY];
     [u synchronize];
 }
 
@@ -5262,60 +5290,15 @@ static void GuestCacheAdd(uint64_t uid, NSString *nick, NSString *sig) {
     GuestCachePut(uid, nick, sig, nil, 0, 0);
 }
 
-// ---------------------------------------------------------------- v22 观众缓存
-// TT 打开别人主页时会建一个用户模型，字段是一个一个 set 进来的，
-// 顺序并不固定：很多机型上先 setNickName: 再 setUid:（旧版只挂昵称那一下，
-// 拿到 uid=0 就整条丢弃 —— 这就是「看了主页却没缓存」的真因）。
-// 现在 uid / 昵称 / 签名 / 头像 / 会员 / 贵族 六个字段全挂，谁先到都能补上。
+// ---------------------------------------------------------------- v25 手动复制
+//
+// 这里原来是一整套「自动缓存」：把 3 万多个类全扫一遍，凡是带 setUid: 的数据模型
+// 就把 setUid:/setNickName:/setIcon: … 全挂上，靠 setter 被调用来偷偷收集。
+// 两个致命问题：
+//   ① 全类扫描 + 大批 setter hook 都在主线程，登录/切页时会明显卡一下；
+//   ② 收进来的是「你浏览过的人」，不是你真想放进去的人，结果名单里一堆不相干的人。
+// v25 整段删除，改成只认你亲手点「复制信息」的那一个。
 
-static NSMutableDictionary<NSString *, NSValue *> *gSetterOrig;
-static NSMutableArray<NSNumber *> *gSawUgc;      // 走一遍日志，确认 hook 真被调到
-
-static id TTVKVCObj(id obj, NSArray *keys);
-
-static void TTVCacheCommit(id obj) {
-    @try {
-        if (!obj) return;
-        // v23：字段名不再只赌一个 —— 不同模型叫法完全不同，挨个试。
-        unsigned long long uid = 0;
-        id un = TTVKVCObj(obj, @[@"uid", @"userId", @"uid64", @"userID"]);
-        if ([un isKindOfClass:[NSNumber class]]) uid = [(NSNumber *)un unsignedLongLongValue];
-        if (!uid && [un isKindOfClass:[NSString class]] && [(NSString *)un length] < 21)
-            uid = strtoull([(NSString *)un UTF8String], NULL, 10);
-        if (!uid) return;
-
-        id nk = TTVKVCObj(obj, @[@"nickName", @"nickname", @"nick", @"userName", @"name"]);
-        if (![nk isKindOfClass:[NSString class]]) return;
-        NSString *nick = (NSString *)nk;
-        if (nick.length == 0 || nick.length > 40) return;
-        if ([nick hasPrefix:@"http"] || [nick hasPrefix:@"{"]) return;   // 明显拿错字段
-
-        id sg = TTVKVCObj(obj, @[@"signature", @"sign", @"intro", @"desc"]);
-        NSString *sig = [sg isKindOfClass:[NSString class]] ? (NSString *)sg : nil;
-
-        id ic = TTVKVCObj(obj, @[@"icon", @"headIcon", @"avatar", @"faceUrl",
-                                 @"headUrl", @"portrait", @"avatarUrl", @"photo"]);
-        NSString *icon = [ic isKindOfClass:[NSString class]] ? (NSString *)ic : nil;
-
-        NSInteger vip = 0;
-        id vv = TTVKVCObj(obj, @[@"vipLevel", @"svipLevel", @"superPlayerLevel"]);
-        if ([vv isKindOfClass:[NSNumber class]]) vip = [(NSNumber *)vv integerValue];
-
-        NSInteger noble = 0;
-        @try {
-            id v = [obj valueForKeyPath:@"nobilityInfo.level"];
-            if ([v isKindOfClass:[NSNumber class]]) noble = [v integerValue];
-        } @catch (NSException *e) {}
-        if (!noble) {
-            id v = TTVKVCObj(obj, @[@"nobleLevel", @"nobilityLevel"]);
-            if ([v isKindOfClass:[NSNumber class]]) noble = [v integerValue];
-        }
-
-        GuestCachePut((uint64_t)uid, nick, sig, icon, vip, noble);
-    } @catch (NSException *e) {}
-}
-
-// 依次试一组 key，第一个拿到的就用
 static id TTVKVCObj(id obj, NSArray *keys) {
     for (NSString *k in keys) {
         @try {
@@ -5326,162 +5309,18 @@ static id TTVKVCObj(id obj, NSArray *keys) {
     return nil;
 }
 
-// 同一个对象连着 set 好几个字段，只在最后一次落盘：延迟 0.25 秒再读整体。
-// 加了两道闸：同一个对象在排队期间不重复排；全局最多 200 条待处理。
-// 没有这两道闸，某些每帧都在 set 的类会把主队列灌满 —— 表现就是界面点不动。
-static NSMutableSet<NSValue *> *gCommitPending;
-
-static void TTVCacheCommitSoon(id obj) {
-    if (!obj) return;
-    if (!gCommitPending) gCommitPending = [NSMutableSet set];
-    if (gCommitPending.count > 200) return;
-    NSValue *pv = [NSValue valueWithPointer:(__bridge void *)obj];
-    if ([gCommitPending containsObject:pv]) return;
-    [gCommitPending addObject:pv];
-
-    __weak id weakObj = obj;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [gCommitPending removeObject:pv];
-        id o = weakObj;
-        if (o) @try { TTVCacheCommit(o); } @catch (NSException *e) {}
-    });
+static NSString *TTVStrAt(id obj, NSArray *keys) {
+    id v = TTVKVCObj(obj, keys);
+    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) return (NSString *)v;
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v description];
+    return nil;
 }
 
-// v24：这里原来有个致命 bug —— class_getInstanceMethod 对「继承来的」setter
-// 返回的是父类同一个 Method 指针。改掉它的 IMP 等于改父类；等子类再挂一遍时，
-// 存下来的 orig 就是我自己刚写进去的 block，于是 block 调 block 调 block ……
-// 无限递归，主线程直接卡死。登录页一进来就死、点哪都没反应、长按也没反应，
-// 就是它。现在只挂「自己类里声明」的方法，并用 IMP 去重兜底。
-
-static NSMutableSet<NSValue *> *gHookedIMP;   // 已经包装过的 IMP，防重复包装
-
-static void TTVHookSetterAny(Class c, NSString *selName) {
-    if (!c) { gHookMiss++; return; }
-    SEL sel = sel_registerName(selName.UTF8String);
-
-    Method m = NULL;
-    unsigned int mc = 0;
-    Method *list = class_copyMethodList(c, &mc);
-    if (list) {
-        for (unsigned int i = 0; i < mc; i++) {
-            if (method_getName(list[i]) == sel) { m = list[i]; break; }
-        }
-        free(list);
-    }
-    if (!m) return;              // 继承来的：父类那边已经挂过，这里必须跳过
-
-    char t = 0;
-    @try {
-        NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
-        if (sig.numberOfArguments >= 3) {
-            const char *a = [sig getArgumentTypeAtIndex:2];
-            if (a) t = a[0];
-        }
-    } @catch (NSException *e) { t = 0; }
-    if (t != '@' && t != '#' && t != 'I' && t != 'Q' && t != 'i' && t != 'q') return;
-
-    IMP orig = method_getImplementation(m);
-    if (!gHookedIMP) gHookedIMP = [NSMutableSet set];
-    NSValue *sigv = [NSValue valueWithPointer:orig];
-    if ([gHookedIMP containsObject:sigv]) return;
-    [gHookedIMP addObject:sigv];
-
-    if (t == '@' || t == '#') {
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, id arg) {
-            ((void (*)(id, SEL, id))orig)(obj, sel, arg);
-            @try { TTVCacheCommitSoon(obj); } @catch (NSException *e) {}
-        }));
-    } else if (t == 'Q') {
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, uint64_t arg) {
-            ((void (*)(id, SEL, uint64_t))orig)(obj, sel, arg);
-            @try { TTVCacheCommitSoon(obj); } @catch (NSException *e) {}
-        }));
-    } else if (t == 'q') {
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, int64_t arg) {
-            ((void (*)(id, SEL, int64_t))orig)(obj, sel, arg);
-            @try { TTVCacheCommitSoon(obj); } @catch (NSException *e) {}
-        }));
-    } else if (t == 'I') {
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, uint32_t arg) {
-            ((void (*)(id, SEL, uint32_t))orig)(obj, sel, arg);
-            @try { TTVCacheCommitSoon(obj); } @catch (NSException *e) {}
-        }));
-    } else {
-        method_setImplementation(m, imp_implementationWithBlock(^(id obj, int32_t arg) {
-            ((void (*)(id, SEL, int32_t))orig)(obj, sel, arg);
-            @try { TTVCacheCommitSoon(obj); } @catch (NSException *e) {}
-        }));
-    }
-    gHookOK++;
-}
-
-static void TTVScanUserModels(BOOL log, BOOL wide) {
-    if (!gSetterOrig) gSetterOrig = [NSMutableDictionary dictionary];
-    if (!gSawUgc) gSawUgc = [NSMutableArray array];
-
-    // 主页 / 榜单 / 房间资料卡 / 帖子作者：字段名各家不同，凡是「有 setUid: 的数据模型」全挂上
-    NSArray *objSetters = @[ @"setNickName:", @"setNickname:",
-                             @"setIcon:", @"setHeadIcon:", @"setAvatar:",
-                             @"setSignature:", @"setFaceMD5:", @"setNobilityInfo:" ];
-    NSArray *uidSetters = @[ @"setUid:", @"setUserId:" ];
-
-    NSMutableArray<NSString *> *hooked = [NSMutableArray array];
-    int total = objc_getClassList(NULL, 0);
-    if (total <= 0) return;
-    Class *all = (Class *)malloc(sizeof(Class) * (size_t)total);
-    if (!all) return;
-    total = objc_getClassList(all, total);
-    for (int i = 0; i < total; i++) {
-        Class c = all[i];
-        const char *nm = class_getName(c);
-        if (!nm) continue;
-        NSString *cn = [NSString stringWithUTF8String:nm];
-        if (!cn.length || [cn hasPrefix:@"_"]) continue;
-        // 名字先过一道，省掉 99% 的类（3 万多个类全查方法表太慢）
-        BOOL likely = NO;
-        for (NSString *kw in @[@"User", @"Profile", @"Card", @"Member", @"UGC",
-                               @"Anchor", @"Role", @"Player", @"Guest", @"Person", @"Author"]) {
-            if ([cn rangeOfString:kw].location != NSNotFound) { likely = YES; break; }
-        }
-        if (!wide && !likely) continue;
-        BOOL hasUid = class_getInstanceMethod(c, sel_registerName("setUid:")) != NULL ||
-                      class_getInstanceMethod(c, sel_registerName("setUserId:")) != NULL;
-        if (!hasUid) continue;
-        // 宽扫时还要求它真带昵称字段，免得把一堆无关模型也挂上
-        if (wide && !class_getInstanceMethod(c, sel_registerName("setNickName:")) &&
-            !class_getInstanceMethod(c, sel_registerName("setNickname:")) &&
-            !class_getInstanceMethod(c, sel_registerName("setIcon:")) &&
-            !class_getInstanceMethod(c, sel_registerName("setHeadIcon:"))) continue;
-        if ([hooked containsObject:cn]) continue;
-        if (wide && hooked.count >= 40) break;   // 宽扫设上限，别把性能拖垮
-        [hooked addObject:cn];
-
-        NSInteger n = 0;
-        for (NSString *st in objSetters) TTVHookSetterAny(c, st), n++;
-        for (NSString *st in uidSetters) TTVHookSetterAny(c, st);
-        if (gSawUgc.count < 12) [gSawUgc addObject:@(n)];
-    }
-    free(all);
-    if (log) {
-        TLog(ChStat, @"观众缓存 hook：全类扫描命中 %lu 个用户模型（uid/昵称/头像/签名/会员/贵族）",
-             (unsigned long)hooked.count);
-    }
-}
-
-static void InstallGuestCacheHook(void) {
-    static BOOL done = NO;
-    if (done) return;
-    done = YES;
-    // 启动时先不扫（3 万个类会拖慢冷启动）。只扫两遍，都走类名关键词那一条路；
-    // 原来 12 秒那次「宽扫」要对 3 万个类各做 4 次方法查找，主线程会卡肉眼可见的一下，
-    // 已经删掉 —— 真正的主页模型一定带 User/Profile/Card 这些词。
-    for (NSNumber *d in @[@1.2, @6.0]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d.doubleValue * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            @try { TTVScanUserModels(d.doubleValue > 5.0, NO); } @catch (NSException *e) {}
-        });
-    }
+static long long TTVLLAt(id obj, NSArray *keys) {
+    id v = TTVKVCObj(obj, keys);
+    if ([v respondsToSelector:@selector(longLongValue)]) return [v longLongValue];
+    if ([v isKindOfClass:[NSString class]]) return strtoll([(NSString *)v UTF8String], NULL, 10);
+    return 0;
 }
 
 // ---------------------------------------------------------------- 设置项
@@ -5720,55 +5559,6 @@ static id TTVFindUserModel(id root, int maxDepth) {
     return nil;
 }
 
-// 浅克隆：优先 copy，没有 NSCopying 就按 ivar 逐个搬
-static id TTVCloneObject(id src) {
-    if (!src) return nil;
-    if ([src respondsToSelector:@selector(copyWithZone:)]) {
-        @try {
-            id c = [src copy];
-            if (c) return c;
-        } @catch (NSException *e) {}
-    }
-    Class cls = object_getClass(src);
-    id dst = nil;
-    @try { dst = class_createInstance(cls, 0); } @catch (NSException *e) { return nil; }
-    if (!dst) return nil;
-
-    for (Class k = cls; k && k != [NSObject class]; k = class_getSuperclass(k)) {
-        unsigned int n = 0;
-        Ivar *ivs = class_copyIvarList(k, &n);
-        if (!ivs) continue;
-        for (unsigned int i = 0; i < n; i++) {
-            const char *t = ivar_getTypeEncoding(ivs[i]);
-            if (!t) continue;
-            if (t[0] == '@') {
-                @try {
-                    id v = object_getIvar(src, ivs[i]);
-                    if (v) { object_setIvar(dst, ivs[i], v); TTVKeep(v); }
-                } @catch (NSException *e) {}
-            } else {
-                // 标量字段照着偏移整段搬。运行时不公开 ivar 的长度，
-                // 就用「下一个 ivar 的偏移 / 类实例总大小」当边界。
-                ptrdiff_t off = ivar_getOffset(ivs[i]);
-                ptrdiff_t end = (ptrdiff_t)class_getInstanceSize(k);
-                for (unsigned int j = 0; j < n; j++) {
-                    ptrdiff_t o2 = ivar_getOffset(ivs[j]);
-                    if (o2 > off && o2 < end) end = o2;
-                }
-                ptrdiff_t sz = end - off;
-                if (sz > 0 && sz <= 64) {
-                    @try {
-                        memcpy((char *)(__bridge void *)dst + off,
-                               (char *)(__bridge void *)src + off, (size_t)sz);
-                    } @catch (NSException *e) {}
-                }
-            }
-        }
-        free(ivs);
-    }
-    return dst;
-}
-
 // 把克隆体里指向旧用户模型的指针换成新的
 static void TTVReplaceIvarPointer(id obj, id from, id to) {
     if (!obj || !from || !to) return;
@@ -5790,7 +5580,171 @@ static void TTVReplaceIvarPointer(id obj, id from, id to) {
     }
 }
 
-// 把一个缓存观众（uid / 昵称 / 头像）写进 TT 的用户模型
+// ---------------------------------------------------------------- v25 克隆与身份替换
+//
+// v24 播报出来全是「我 进入房间」，根因在这里：
+//   * TT 的消息对象是不可变的，`[msg copy]` 直接 return self（同一个对象）。
+//     我们以为克隆了很多条，其实只是把**同一条「我进入房间」**插了 N 遍；
+//   * 这些消息类是 Swift 写的，`class_copyIvarList` 拿到的是空的，
+//     所以「把里面的用户模型换成缓存观众」这一步根本没生效。
+// v25 的做法：
+//   1) 敢拿不到独立对象，就按实例大小整段 memcpy 一份（Swift 类没有 objc ivar，只能这么拷）；
+//   2) 在拷贝体的内存里把「我的 uid」按值扫一遍换成目标 uid；
+//   3) 再挂 RealTimeVoiceMessageHandler，让它在给这条消息拼昵称时直接吐出目标昵称。
+// 三条一起上，无论官方是「按 uid 查名字」还是「用消息里存的昵称」，都只会显示目标人。
+
+static NSMutableArray *gNatRawClones;          // memcpy 出来的独立对象：不释放，防内部引用被过度 release
+static NSMutableDictionary<NSValue *, NSDictionary *> *gOursMsgs;   // 我们插进去的消息 → 目标资料
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gOursByUid; // 目标 uid → 资料
+
+static BOOL TTVIsRawClone(id o) {
+    if (!o || !gNatRawClones) return NO;
+    return [gNatRawClones containsObject:o];
+}
+
+static void TTVMarkOurs(id msg, NSDictionary *d) {
+    if (!msg || ![d isKindOfClass:[NSDictionary class]]) return;
+    if (!gOursMsgs) gOursMsgs = [NSMutableDictionary dictionary];
+    if (gOursMsgs.count > 600) [gOursMsgs removeAllObjects];
+    gOursMsgs[[NSValue valueWithPointer:(__bridge void *)msg]] = d;
+}
+
+// 消息对象可能在官方内部被换成另一个实例（copy / 重建）。
+// 所以除了按指针查，还要按「消息里带的 uid」查 —— 我们改过的 uid 就是目标观众。
+static NSDictionary *TTVOursByUid(id msg) {
+    if (!msg || !gOursMsgs.count) return nil;
+    uint64_t uid = 0;
+    for (NSString *k in @[@"uid", @"userId", @"senderUid", @"fromUid", @"uid64"]) {
+        @try {
+            id v = [msg valueForKey:k];
+            if ([v respondsToSelector:@selector(unsignedLongLongValue)]) {
+                uid = [v unsignedLongLongValue];
+                if (uid) break;
+            }
+        } @catch (NSException *e) {}
+    }
+    if (!uid) return nil;
+    NSDictionary *d = gOursMsgs[@(uid)];
+    return d;
+}
+
+static NSDictionary *TTVOursOf(id msg) {
+    if (!msg || !gOursMsgs.count) return nil;
+    NSDictionary *d = gOursMsgs[[NSValue valueWithPointer:(__bridge void *)msg]];
+    if (d) return d;
+    return TTVOursByUid(msg);
+}
+
+// 我的昵称（拼接「我 进入房间」那种成品字符串要用）
+static NSString *tt_myNick(void) {
+    static NSString *nk;
+    if (nk.length) return nk;
+    @try {
+        Class um = objc_getClass("TTUserManager");
+        if (um) {
+            for (NSString *sn in @[@"myNickName", @"myNick", @"nickName"]) {
+                SEL sel = sel_registerName(sn.UTF8String);
+                if (!class_respondsToSelector(object_getClass((id)um), sel)) continue;
+                id v = ((id (*)(id, SEL))objc_msgSend)((id)um, sel);
+                if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) {
+                    nk = v;
+                    return nk;
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+
+// 造一条属于我们自己的消息对象。
+//
+// v24 用 [msg copy] 克隆，结果复制出来还是同一条「我进入房间」——
+// TT 的消息模型是不可变的，copy 直接 return self，于是公屏上刷出 5 条一模一样的「我」。
+// v25 换思路：拿官方模板的**类**，用 alloc/init 造一个全新对象，
+// 再把模板里的字段一个一个搬过来（KVC 读写），最后把 uid / 昵称 / 头像换成目标观众。
+// 这样每条消息都是独立对象，昵称也各不相同。
+static id TTVCloneObject(id src) {
+    if (!src) return nil;
+    Class cls = object_getClass(src);
+    if (!cls) return nil;
+
+    id dst = nil;
+    @try {
+        dst = [[cls alloc] init];
+    } @catch (NSException *e) { dst = nil; }
+    if (!dst) {
+        // 有些类 init 不可用，退回 class_createInstance
+        @try { dst = class_createInstance(cls, 0); } @catch (NSException *e) { return nil; }
+    }
+    if (!dst) return nil;
+
+    // 把模板的字段全搬过来
+    NSArray *keys = nil;
+    @try {
+        keys = [dst allKeys];              // TT 的 protobuf 模型有 allKeys
+    } @catch (NSException *e) { keys = nil; }
+    if (keys.count) {
+        for (NSString *k in keys) {
+            @try {
+                id v = [src valueForKey:k];
+                if (v && ![v isKindOfClass:[NSNull class]]) [dst setValue:v forKey:k];
+            } @catch (NSException *e) {}
+        }
+    } else {
+        // 没有 allKeys：枚举模板类的 setter 名，逐个搬
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(cls, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *sn = sel_getName(method_getName(ms[i]));
+            if (strncmp(sn, "set", 3) != 0) continue;
+            const char *enc = method_getTypeEncoding(ms[i]);
+            if (!enc || enc[0] != 'v') continue;
+            if (enc[3] != '@') continue;                 // 只搬对象参数
+            NSString *selName = [NSString stringWithUTF8String:sn];
+            NSString *key = [selName substringFromIndex:3];
+            key = [key substringToIndex:key.length - 1];  // 去掉冒号
+            if (!key.length) continue;
+            @try {
+                id v = [src valueForKey:key];
+                if (v && ![v isKindOfClass:[NSNull class]]) [dst setValue:v forKey:key];
+            } @catch (NSException *e) {}
+        }
+        free(ms);
+    }
+
+    if (!gNatRawClones) gNatRawClones = [NSMutableArray array];
+    [gNatRawClones addObject:dst];      // 强持有，别让官方提前释放
+    return dst;
+}
+
+// 在拷贝体的内存里按值把「我的 uid」换成目标 uid。
+// 只扫 8 字节对齐的字，先试 64 位再试其中的两个 32 位 —— uid 在 TT 里这两种宽度都有。
+static void TTVPatchUidRaw(id clone, uint64_t myUid, uint64_t target) {
+    if (!clone || !myUid || !target || myUid == target) return;
+    Class cls = object_getClass(clone);
+    size_t sz = 0;
+    @try { sz = class_getInstanceSize(cls); } @catch (NSException *e) { return; }
+    if (sz < 8 || sz > 8192) return;
+    uint8_t *p = (uint8_t *)(__bridge void *)clone;
+    for (size_t off = sizeof(void *); off + 8 <= sz; off += 8) {
+        uint64_t v = 0;
+        memcpy(&v, p + off, 8);
+        if (v == myUid) { memcpy(p + off, &target, 8); continue; }
+        uint32_t h = 0, l = 0;
+        memcpy(&h, p + off, 4);
+        if ((uint64_t)h == myUid) {
+            uint32_t t = (uint32_t)target;
+            memcpy(p + off, &t, 4);
+        }
+        memcpy(&l, p + off + 4, 4);
+        if ((uint64_t)l == myUid) {
+            uint32_t t = (uint32_t)target;
+            memcpy(p + off + 4, &t, 4);
+        }
+    }
+}
+
+// 把一个缓存观众（uid / 昵称 / 头像）写进 TT 的用户模型（ObjC 模型走这条）
 static void TTVSetUserFields(id user, NSDictionary *d) {
     if (!user || ![d isKindOfClass:[NSDictionary class]]) return;
     uint64_t uid = [d[@"u"] unsignedLongLongValue];
@@ -5814,7 +5768,30 @@ static void TTVSetUserFields(id user, NSDictionary *d) {
     }
 }
 
-// 有的版本消息里存的是拼好的成品字符串，那就顺手把旧昵称替换掉
+// 直接对着消息对象试 KVC（Swift 类只要属性是 @objc dynamic 就能写进去）
+static void TTVTrySetFieldsOnMsg(id msg, NSDictionary *d) {
+    if (!msg || ![d isKindOfClass:[NSDictionary class]]) return;
+    uint64_t uid = [d[@"u"] unsignedLongLongValue];
+    NSString *nick = d[@"n"];
+    NSString *icon = d[@"a"];
+    if (uid) {
+        for (NSString *k in @[@"uid", @"userId", @"senderUid", @"fromUid"]) {
+            @try { [msg setValue:@(uid) forKey:k]; } @catch (NSException *e) {}
+        }
+    }
+    if ([nick isKindOfClass:[NSString class]] && nick.length) {
+        for (NSString *k in @[@"nickName", @"nick", @"senderNick", @"fromNick", @"userName"]) {
+            @try { [msg setValue:nick forKey:k]; } @catch (NSException *e) {}
+        }
+    }
+    if ([icon isKindOfClass:[NSString class]] && icon.length > 8) {
+        for (NSString *k in @[@"icon", @"headIcon", @"avatar", @"faceUrl", @"senderIcon"]) {
+            @try { [msg setValue:icon forKey:k]; } @catch (NSException *e) {}
+        }
+    }
+}
+
+// 成品字符串里的旧昵称替换（ObjC 模型 + 字符串字段）
 static void TTVReplaceStringIn(id obj, NSString *oldS, NSString *newS, int depth) {
     if (!obj || depth < 0 || !oldS.length || !newS.length) return;
     for (Class c = object_getClass(obj); c && c != [NSObject class]; c = class_getSuperclass(c)) {
@@ -5853,12 +5830,67 @@ static void TTVReplaceStringIn(id obj, NSString *oldS, NSString *newS, int depth
     }
 }
 
+// 拼一条「目标昵称」的富文本，属性沿用官方原来那份（字号 / 颜色 / 描边都一致）
+static NSAttributedString *TTVNickAttributed(NSString *nick, NSAttributedString *base) {
+    if (![nick isKindOfClass:[NSString class]] || !nick.length) return base;
+    NSMutableAttributedString *m = [[NSMutableAttributedString alloc] initWithString:nick];
+    if ([base isKindOfClass:[NSAttributedString class]] && base.length) {
+        NSDictionary *attrs = nil;
+        @try { attrs = [base attributesAtIndex:0 effectiveRange:NULL]; } @catch (NSException *e) { attrs = nil; }
+        if (attrs) [m setAttributes:attrs range:NSMakeRange(0, m.length)];
+    }
+    return m;
+}
+
 // 麦位：把缓存观众补进「麦上的人」，让官方自己排版头像
 static NSArray *TTVInjectMembers(NSArray *orig);
+
+// ---------------------------------------------------------------- v25 「是我吗」判定
+//
+// 截图里公屏那条写的是「我 进入房间」，而不是目标观众的昵称。
+// 真因找到了：TT 判断「这条消息是不是我自己发的」用的是
+//   TTUserManager +isMeUid:   ← 消息里的 uid 跟我的 uid 一比，一样就显示「我」
+// 我们把消息里的 uid 换成目标观众后，如果这个判定仍然返回 YES，
+// 官方就还是按「我自己进房」渲染，名字写死成「我」。
+// 所以这里要让「我们插进去的 uid」永远不被认成自己。
+
+static BOOL TTVIsOurUid(uint64_t uid) {
+    if (!uid || !gOursByUid.count) return NO;
+    return (gOursByUid[@(uid)] != nil);
+}
+
+static void InstallIsMeUidHook(void) {
+    Class um = objc_getClass("TTUserManager");
+    if (!um) return;
+
+    // +isMeUid: (uint32)
+    SEL s = sel_registerName("isMeUid:");
+    Method m = class_getInstanceMethod(um, s);
+    if (m) {
+        IMP orig = method_getImplementation(m);
+        method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self_, uint32_t uid) {
+            if (TTVIsOurUid((uint64_t)uid)) return NO;
+            return ((BOOL (*)(id, SEL, uint32_t))orig)(self_, s, uid);
+        }));
+        TLog(ChStat, @"原生进房：uid 归属判定已接管");
+    }
+
+    // +isTheSameOne:other:  (两个 uid 比)
+    SEL s2 = sel_registerName("isTheSameOne:other:");
+    Method m2 = class_getInstanceMethod(um, s2);
+    if (m2) {
+        IMP orig2 = method_getImplementation(m2);
+        method_setImplementation(m2, imp_implementationWithBlock(^BOOL(id self_, uint32_t a, uint32_t b) {
+            if (TTVIsOurUid((uint64_t)a) || TTVIsOurUid((uint64_t)b)) return NO;
+            return ((BOOL (*)(id, SEL, uint32_t, uint32_t))orig2)(self_, s2, a, b);
+        }));
+    }
+}
 
 static void InstallRoomNativeHook(void) {
     if (gNatInstalled) return;
     gNatInstalled = YES;
+    InstallIsMeUidHook();
 
     Class msgCls = objc_getClass("RealTimeVoiceMessageControl");
     if (msgCls) {
@@ -5869,12 +5901,13 @@ static void InstallRoomNativeHook(void) {
             method_setImplementation(m, imp_implementationWithBlock(^(id self_, id msg) {
                 gNatMsgCtl = self_;
                 @try {
-                    if (msg && !gNatLoggedMsg) {
+                    BOOL mine = (TTVOursOf(msg) != nil);
+                    if (msg && !mine && !gNatLoggedMsg) {
                         gNatLoggedMsg = YES;
                         TLog(ChStat, @"原生进房：已接管公屏投递（消息体 %@）",
                              NSStringFromClass([msg class]));
                     }
-                    if (!gNatEnterTpl && msg && TTVObjectTreeHasText(msg, @"进入", 3)) {
+                    if (!mine && !gNatEnterTpl && msg && TTVObjectTreeHasText(msg, @"进入", 3)) {
                         gNatEnterTpl = msg;
                         TLog(ChStat, @"原生进房：已抓到官方「进入房间」消息样本，可以开始进房");
                     }
@@ -5887,6 +5920,159 @@ static void InstallRoomNativeHook(void) {
         }
     } else {
         TLog(ChStat, @"原生进房：没找到 RealTimeVoiceMessageControl");
+    }
+
+    // ---------------------------------------------------------------- 昵称接管
+    //
+    // 截图里公屏刷出来的是 5 条一模一样的「我 进入房间」。两个原因叠加：
+    //   ① 消息体是不可变的，copy 拿回来的还是同一条，于是同一条被插了 5 遍；
+    //   ② 「我」这个字是 TT 自己写死的 —— 它按消息里的 uid 判断「是不是我自己」，
+    //      是的话就显示「我」，不是的话才去查这个人的昵称。
+    // 所以光改昵称字段没用，必须在**它取名字的那一步**接管。
+    // 落点（6.90.0 符号表里挖到的）：
+    //   -getVestOrNickFromMessage:   取名字的地方，返回 NSString
+    //   -handleNickName:maxCount:     名字再加工
+    //   -attributedName:              拼成富文本
+    //   -dealForEnterRoomMsg:         「XX 进入房间」这条系统消息的专用入口
+    // 四处一起上，无论官方走哪条分支，都只会显示目标观众的昵称。
+    Class hc = objc_getClass("RealTimeVoiceMessageHandler");
+    if (hc) {
+        // 1) 取名字的直接入口
+        for (NSString *sn in @[@"getVestOrNickFromMessage:"]) {
+            SEL s = sel_registerName(sn.UTF8String);
+            Method m = class_getInstanceMethod(hc, s);
+            if (!m) continue;
+            IMP orig = method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^id(id self_, id msg) {
+                NSDictionary *d = TTVOursOf(msg);
+                if (!d) return ((id (*)(id, SEL, id))orig)(self_, s, msg);
+                NSString *nick = d[@"n"];
+                if ([nick isKindOfClass:[NSString class]] && nick.length) return nick;
+                return ((id (*)(id, SEL, id))orig)(self_, s, msg);
+            }));
+        }
+        // 2) 名字加工：带 maxCount 的那个
+        {
+            SEL s = sel_registerName("handleNickName:maxCount:");
+            Method m = class_getInstanceMethod(hc, s);
+            if (m) {
+                IMP orig = method_getImplementation(m);
+                method_setImplementation(m, imp_implementationWithBlock(^id(id self_, id msg, unsigned long long max) {
+                    NSDictionary *d = TTVOursOf(msg);
+                    if (!d) return ((id (*)(id, SEL, id, unsigned long long))orig)(self_, s, msg, max);
+                    NSString *nick = d[@"n"];
+                    if (![nick isKindOfClass:[NSString class]] || !nick.length)
+                        return ((id (*)(id, SEL, id, unsigned long long))orig)(self_, s, msg, max);
+                    if (max > 0 && nick.length > max)
+                        nick = [[nick substringToIndex:(NSUInteger)max]
+                                stringByAppendingString:@"…"];
+                    return nick;
+                }));
+            }
+        }
+        // 3) 富文本昵称
+        {
+            SEL an = sel_registerName("attributedName:");
+            Method hm = class_getInstanceMethod(hc, an);
+            if (hm) {
+                IMP horig = method_getImplementation(hm);
+                method_setImplementation(hm, imp_implementationWithBlock(^id(id self_, id msg) {
+                    NSDictionary *d = TTVOursOf(msg);
+                    if (!d) return ((id (*)(id, SEL, id))horig)(self_, an, msg);
+                    id base = nil;
+                    @try { base = ((id (*)(id, SEL, id))horig)(self_, an, msg); } @catch (NSException *e) {}
+                    return TTVNickAttributed(d[@"n"], (NSAttributedString *)base);
+                }));
+            }
+        }
+        // 4) 「进入房间」系统消息的专用入口：返回值里如果混着「我」就换掉
+        for (NSString *sn in @[@"dealForEnterRoomMsg:",
+                                @"dealForEnterRoomMsg_normal:",
+                                @"dealForEnterRoomMsg_superChannel:"]) {
+            SEL s = sel_registerName(sn.UTF8String);
+            Method m = class_getInstanceMethod(hc, s);
+            if (!m) continue;
+            IMP orig = method_getImplementation(m);
+            method_setImplementation(m, imp_implementationWithBlock(^id(id self_, id msg) {
+                id base = ((id (*)(id, SEL, id))orig)(self_, s, msg);
+                NSDictionary *d = TTVOursOf(msg);
+                if (!d) return base;
+                NSString *nick = d[@"n"];
+                if (![nick isKindOfClass:[NSString class]] || !nick.length) return base;
+                if ([base isKindOfClass:[NSAttributedString class]]) {
+                    NSAttributedString *as = (NSAttributedString *)base;
+                    NSString *txt = as.string;
+                    if (!txt.length) return base;
+                    // 把「我」换成目标昵称（只在这条我们自己插的消息上换）
+                    NSMutableAttributedString *ms = [as mutableCopy];
+                    NSRange r = [ms.string rangeOfString:@"我"];
+                    while (r.location != NSNotFound) {
+                        [ms replaceCharactersInRange:r withString:nick];
+                        NSString *now = ms.string;
+                        r = [now rangeOfString:@"我" options:0
+                                         range:NSMakeRange(r.location + nick.length,
+                                                           now.length - r.location - nick.length)];
+                    }
+                    return ms;
+                }
+                if ([base isKindOfClass:[NSString class]]) {
+                    NSString *txt = (NSString *)base;
+                    if ([txt rangeOfString:@"我"].location == NSNotFound) return base;
+                    return [txt stringByReplacingOccurrencesOfString:@"我" withString:nick];
+                }
+                return base;
+            }));
+        }
+        // 5) 正文里混了「我的昵称」（有些版本会把名字拼进正文），一并换掉
+        for (NSString *sn in @[@"attributedSystemContent:", @"attributedMessageContent:"]) {
+            SEL csel = sel_registerName(sn.UTF8String);
+            Method cm = class_getInstanceMethod(hc, csel);
+            if (!cm) continue;
+            IMP corig = method_getImplementation(cm);
+            method_setImplementation(cm, imp_implementationWithBlock(^id(id self_, id msg) {
+                id base = ((id (*)(id, SEL, id))corig)(self_, csel, msg);
+                NSDictionary *d = TTVOursOf(msg);
+                if (!d) return base;
+                NSString *nick = d[@"n"];
+                if (![nick isKindOfClass:[NSString class]] || !nick.length) return base;
+                if ([base isKindOfClass:[NSAttributedString class]]) {
+                    NSAttributedString *as = (NSAttributedString *)base;
+                    if (![as.string length]) return base;
+                    NSMutableAttributedString *ms = [as mutableCopy];
+                    // 「我」这个字是官方写死的；我的真实昵称也可能出现，两个都换
+                    NSString *me = tt_myNick();
+                    if (me.length) {
+                        [ms replaceOccurrencesOfString:me withString:nick
+                                                 options:0 range:NSMakeRange(0, ms.length)];
+                    }
+                    NSRange r = [ms.string rangeOfString:@"我"];
+                    while (r.location != NSNotFound) {
+                        [ms replaceCharactersInRange:r withString:nick];
+                        NSString *now = ms.string;
+                        r = [now rangeOfString:@"我" options:0
+                                         range:NSMakeRange(r.location + nick.length,
+                                                           now.length - r.location - nick.length)];
+                    }
+                    return ms;
+                }
+                return base;
+            }));
+        }
+        TLog(ChStat, @"原生进房：昵称取名链路已接管");
+    }
+
+    // 公屏控件自己的 myuid：官方用它判断消息是不是「我自己」的。
+    // 我们插进去的消息 uid 是目标观众，绝不能被当成自己。
+    Class mctl = objc_getClass("RealTimeVoiceMessageControl");
+    if (mctl) {
+        SEL mys = sel_registerName("myuid");
+        Method mym = class_getInstanceMethod(mctl, mys);
+        if (mym) {
+            IMP myorig = method_getImplementation(mym);
+            method_setImplementation(mym, imp_implementationWithBlock(^unsigned int(id obj) {
+                return ((unsigned int (*)(id, SEL))myorig)(obj, mys);
+            }));
+        }
     }
 
     Class micCls = objc_getClass("RealTimeMicControl");
@@ -5916,34 +6102,49 @@ static BOOL TTRoomNativeArrive(NSDictionary *d) {
     if (!tpl || !ctl) {
         if (!gNatLoggedNoTpl) {
             gNatLoggedNoTpl = YES;
-            TLog(ChStat, @"原生进房：还没拿到官方「进入房间」样本，等房间里有人进出后就会开始显示");
+            TLog(ChStat, @"原生进房：还没拿到官方「进入房间」样本。在房间里等真人进/出一次，或自己退出重进，就会抓到");
         }
         return NO;
     }
 
     id clone = TTVCloneObject(tpl);
-    if (!clone) return NO;
+    if (!clone) {
+        TLog(ChStat, @"原生进房：这条消息造不出独立对象，跳过（不影响真人消息）");
+        return NO;
+    }
 
+    uint64_t uid = [d[@"u"] unsignedLongLongValue];
     NSString *oldNick = nil;
     id origUser = TTVFindUserModel(tpl, 4);
-    id user = origUser;
-    if (user) {
-        @try { oldNick = [user valueForKey:@"nickName"]; } @catch (NSException *e) {}
+    if (origUser) {
+        @try { oldNick = [origUser valueForKey:@"nickName"]; } @catch (NSException *e) {}
         if (![oldNick isKindOfClass:[NSString class]] || !oldNick.length) {
-            @try { oldNick = [user valueForKey:@"nick"]; } @catch (NSException *e) {}
+            @try { oldNick = [origUser valueForKey:@"nick"]; } @catch (NSException *e) {}
         }
-        // copy 是浅拷贝，里面的用户模型还是同一个对象 —— 必须先换成克隆体，
-        // 否则改昵称会把公屏上那条真实消息一起改掉
-        id u2 = TTVCloneObject(user);
-        if (u2) {
-            TTVReplaceIvarPointer(clone, user, u2);
-            user = u2;
+        id u2 = TTVCloneObject(origUser);
+        if (u2 && u2 != origUser) {
+            TTVReplaceIvarPointer(clone, origUser, u2);
+            TTVSetUserFields(u2, d);
         }
-        TTVSetUserFields(user, d);
     }
+
+    // 先灌昵称/头像/uid，再把 uid 按值扫一遍（Swift 类没 ivar，KVC 有时也不认）
+    TTVSetUserFields(clone, d);
+    TTVTrySetFieldsOnMsg(clone, d);
+    TTVPatchUidRaw(clone, tt_myUid(), uid);
+
+    // 成品字符串里的旧昵称换成新昵称
     if ([oldNick isKindOfClass:[NSString class]] && oldNick.length &&
         ![oldNick isEqualToString:nick]) {
         TTVReplaceStringIn(clone, oldNick, nick, 4);
+    }
+
+    // 标记：之后官方拼昵称时会问我们「这条显示谁」
+    TTVMarkOurs(clone, d);
+    if (uid) {
+        if (!gOursByUid) gOursByUid = [NSMutableDictionary dictionary];
+        [gOursByUid removeObjectForKey:@(uid)];
+        gOursByUid[@(uid)] = d;
     }
 
     @try {
@@ -6154,39 +6355,125 @@ static NSInteger SeatMicCount(void) {
 
 // ---------------------------------------------------------------- 开屏：真·跳过
 
+static NSMutableSet *gSplashNotified;   // 已经替它回调过失败的广告对象
+
 static void InstallSplashKill(void) {
     NSUInteger n = 0;
+    if (!gSplashNotified) gSplashNotified = [NSMutableSet set];
 
-    // 1) TT 自己的开屏工具：不建视图、不加载广告
+    // 1) TT 自己的开屏工具
+    //
+    // v25 之前是直接把 createSplashAdViewAndLoadAdData 吞掉，
+    // 结果 TT 永远等不到「加载完成/失败」的回调，启动流程卡住。
+    // 现在：让 TT 自己的流程正常走完（它内部会调 CSJ 的 loadAdData，
+    // 而 CSJ 的展示入口已经被掐掉、超时压到 0.2 秒），
+    // 只把它的**展示**动作掐掉。这样 TT 的状态机完整，不会卡。
     for (NSString *cn in @[@"TTDSPSplashTool", @"TTIOPSplashTool"]) {
         Class c = objc_getClass(cn.UTF8String);
         if (!c) continue;
-        SEL s = sel_registerName("createSplashAdViewAndLoadAdData");
-        Method m = class_getInstanceMethod(c, s);
-        if (m) {
-            method_setImplementation(m, imp_implementationWithBlock(^(id obj) { (void)obj; }));
+        // 展示类动作：不执行
+        for (NSString *sn in @[@"onSplashAdSuccessToPresentWithAd:",
+                                @"onSplashAdSuccessPresentScreenWithAd:",
+                                @"onSplashAdFailToPresentWithAd:error:"]) {
+            SEL ps = sel_registerName(sn.UTF8String);
+            Method pm = class_getInstanceMethod(c, ps);
+            if (!pm) continue;
+            method_setImplementation(pm, imp_implementationWithBlock(^(id obj, id a, id b) {
+                (void)obj; (void)a; (void)b;
+            }));
+            n++;
+        }
+        // 关闭动作：执行（把广告窗口收掉，避免残留）
+        SEL cs = sel_registerName("closeAndFreeSplashAd");
+        Method cm = class_getInstanceMethod(c, cs);
+        if (cm) {
+            IMP corig = method_getImplementation(cm);
+            method_setImplementation(cm, imp_implementationWithBlock(^(id obj) {
+                @try { ((void (*)(id, SEL))corig)(obj, cs); } @catch (NSException *e) {}
+            }));
             n++;
         }
     }
 
-    // 2) 穿山甲 CSJ：不加载 + 超时压到 0.2 秒（默认 5 秒就是在等这个）
+    // 2) 穿山甲 CSJ
+    //
+    // v25 之前是直接把 loadAdData 吞掉 —— 结果 SDK 的状态机永远走不到
+    // 「加载失败」那个分支，TT 那边一直在等广告回调，表现为
+    // 「点开屏同意后卡住，等好几秒才进去」。
+    // 现在改成：loadAdData 照常调用（让它按正常流程走完），
+    // 但把容忍超时压到 0.2 秒，同时把**展示**入口掐掉 ——
+    // 广告照样加载、照样回调，TT 不再等，只是不会真的显示出来。
     Class csj = objc_getClass("CSJSplashAd");
     if (csj) {
-        SEL ls = sel_registerName("loadAdData");
-        Method lm = class_getInstanceMethod(csj, ls);
-        if (lm) { method_setImplementation(lm, imp_implementationWithBlock(^(id obj) { (void)obj; })); n++; }
+        // 展示入口：不显示
+        for (NSString *sn in @[@"showSplashViewInRootViewController:",
+                                @"p_showSplashViewInRootViewController:",
+                                @"showSplashCardInRootVC:"]) {
+            SEL ss = sel_registerName(sn.UTF8String);
+            Method sm = class_getInstanceMethod(csj, ss);
+            if (!sm) continue;
+            method_setImplementation(sm, imp_implementationWithBlock(^(id obj, id a) { (void)obj; (void)a; }));
+            n++;
+        }
 
+        // v25：这里原来是把 setter 整个吞掉 —— 结果 SDK 自己的 ivar 还是默认 5 秒，
+        // 我们只骗过了 getter，超时照样等满 5 秒。现在改成「调用原实现，但把值压到 0.2」。
         SEL ts = sel_registerName("setTolerateTimeout:");
         Method tm = class_getInstanceMethod(csj, ts);
-        if (tm) { method_setImplementation(tm, imp_implementationWithBlock(^(id obj, double v) {
-            (void)obj; (void)v;
-        })); n++; }
+        if (tm) {
+            IMP torig = method_getImplementation(tm);
+            method_setImplementation(tm, imp_implementationWithBlock(^(id obj, double v) {
+                (void)v;
+                ((void (*)(id, SEL, double))torig)(obj, ts, 0.2);
+            }));
+            n++;
+        }
 
         SEL gs = sel_registerName("tolerateTimeout");
         Method gm = class_getInstanceMethod(csj, gs);
         if (gm) { method_setImplementation(gm, imp_implementationWithBlock(^double(id obj) {
             (void)obj; return 0.2;
         })); n++; }
+
+        // 兜底：0.4 秒后如果 SDK 还没回调失败，我们替它回调一次。
+        // TT 的开屏工具靠这个回调把流程放行，不回调就会卡在启动阶段。
+        SEL dl = sel_registerName("delegate");
+        Method dm = class_getInstanceMethod(csj, dl);
+        if (dm) {
+            IMP dorig = method_getImplementation(dm);
+            method_setImplementation(dm, imp_implementationWithBlock(^id(id obj) {
+                id del = ((id (*)(id, SEL))dorig)(obj, dl);
+                if (del && ![gSplashNotified containsObject:(__bridge id)obj]) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        @try {
+                            if ([gSplashNotified containsObject:(__bridge id)obj]) return;
+                            [gSplashNotified addObject:(__bridge id)obj];
+                            // CSJSplashAd 的委托回调名就是这一个
+                            for (NSString *fn in @[@"splashAdDidFailToLoadWithError:",
+                                                   @"splash:didFailToLoadAdWithError:",
+                                                   @"onSplashAdLoadFailWithAd:error:"]) {
+                                SEL fs = sel_registerName(fn.UTF8String);
+                                if (![del respondsToSelector:fs]) continue;
+                                NSError *err = [NSError errorWithDomain:@"ttvc" code:-1 userInfo:nil];
+                                @try {
+                                    if ([fn hasPrefix:@"splashAdDidFail"]) {
+                                        ((void (*)(id, SEL, id))objc_msgSend)(del, fs, err);
+                                    } else if ([fn hasPrefix:@"splash:"]) {
+                                        ((void (*)(id, SEL, id, id))objc_msgSend)(del, fs, obj, err);
+                                    } else {
+                                        ((void (*)(id, SEL, id, id))objc_msgSend)(del, fs, obj, err);
+                                    }
+                                } @catch (NSException *e) {}
+                                break;
+                            }
+                        } @catch (NSException *e) {}
+                    });
+                }
+                return del;
+            }));
+            n++;
+        }
     }
 
     // 3) 其他家的开屏：load 一律不执行
@@ -6214,10 +6501,12 @@ static void InstallSplashKill(void) {
     // 4) 倒计时模型归零
     Class iop = objc_getClass("TTSplashScreenIOPModel");
     if (iop) {
+        // v25：countDownTime 的返回类型是「对象」（NSString），原来写 ^NSInteger 返回 0，
+        // 调用方会把 0 当对象指针用 —— 拿到的倒计时是个垃圾值，开屏就会卡在那儿等。
         SEL s = sel_registerName("countDownTime");
         Method m = class_getInstanceMethod(iop, s);
-        if (m) { method_setImplementation(m, imp_implementationWithBlock(^NSInteger(id obj) {
-            (void)obj; return 0;
+        if (m) { method_setImplementation(m, imp_implementationWithBlock(^id(id obj) {
+            (void)obj; return @"";
         })); n++; }
     }
 
@@ -6444,8 +6733,9 @@ static void WalletClearCache(void) {
     GuestStop();
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     [u removeObjectForKey:V18_GUEST_KEY];
+    [u removeObjectForKey:V25_COPY_KEY];
     [u synchronize];
-    TLog(ChStat, @"观众缓存已清空");
+    TLog(ChStat, @"进房名单已清空");
 }
 
 static void WalletMysteryOff(void) {
@@ -6460,7 +6750,7 @@ static void WalletMysteryOff(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 24;
+static const NSInteger kBuildNo = 25;
 
 
 #pragma mark - v20 主页数字直写 / 侧边栏入口
@@ -6703,6 +6993,358 @@ static void TTVInstallSideEntry(void) {
     gSideBtn = b;
 }
 
+// ---------------------------------------------------------------- v25 房间成员条头像（圈1）
+//
+// 圈1 那条横栏（左边一个头像，右边「N人 / 下麦」「N只 / 在房」）是官方控件。
+// 这里不再往窗口上铺浮层，只在那条横栏**内部**贴一排真实头像：
+// 它是横栏的子视图，跟着横栏一起移动、一起被裁剪，看起来就是横栏自己的一部分。
+
+static NSCache *gAvaCache;
+
+static void TTVAvatarLoad(NSString *u, UIImageView *iv) {
+    if (![u isKindOfClass:[NSString class]] || u.length < 8 || !iv) return;
+    if (!gAvaCache) {
+        gAvaCache = [NSCache new];
+        gAvaCache.countLimit = 160;
+    }
+    UIImage *hit = [gAvaCache objectForKey:u];
+    if (hit) { iv.image = hit; return; }
+    iv.image = nil;
+    NSURL *url = [NSURL URLWithString:u];
+    if (!url) return;
+    __weak UIImageView *wiv = iv;
+    NSURLSessionDataTask *t = [[NSURLSession sharedSession]
+        dataTaskWithURL:url
+      completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        if (!d.length) return;
+        UIImage *img = [UIImage imageWithData:d];
+        if (!img) return;
+        [gAvaCache setObject:img forKey:u];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (wiv) wiv.image = img;
+        });
+    }];
+    [t resume];
+}
+
+@interface TTAvatarStrip : UIView
+@property (nonatomic, copy) NSArray *items;
+@end
+
+@implementation TTAvatarStrip {
+    NSMutableArray<UIImageView *> *_ivs;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = NO;
+    self.clipsToBounds = YES;
+    _ivs = [NSMutableArray array];
+    return self;
+}
+
+- (void)setItems:(NSArray *)items {
+    _items = [items copy];
+    NSUInteger need = MIN(_items.count, (NSUInteger)12);
+    while (_ivs.count > need) {
+        UIImageView *v = _ivs.lastObject;
+        [_ivs removeLastObject];
+        [v removeFromSuperview];
+    }
+    while (_ivs.count < need) {
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectZero];
+        iv.contentMode = UIViewContentModeScaleAspectFill;
+        iv.clipsToBounds = YES;
+        iv.layer.cornerRadius = 12;
+        iv.layer.cornerCurve = kCACornerCurveContinuous;
+        iv.layer.borderWidth = 1.0;
+        iv.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.55].CGColor;
+        iv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
+        [self addSubview:iv];
+        [_ivs addObject:iv];
+    }
+    [self layoutItems];
+}
+
+- (void)layoutItems {
+    CGFloat size = MIN(24.0, MAX(16.0, self.bounds.size.height - 8));
+    CGFloat gap = 3.0, x = 0;
+    for (NSUInteger i = 0; i < _ivs.count; i++) {
+        UIImageView *iv = _ivs[i];
+        iv.layer.cornerRadius = size / 2.0;
+        iv.frame = CGRectMake(x, (self.bounds.size.height - size) / 2.0, size, size);
+        x += size + gap;
+        NSDictionary *d = (i < _items.count) ? _items[i] : nil;
+        NSString *u = d[@"a"];
+        if ([u isKindOfClass:[NSString class]] && u.length > 8) {
+            TTVAvatarLoad(u, iv);
+        } else {
+            iv.image = nil;
+        }
+    }
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self layoutItems];
+}
+
+@end
+
+static TTAvatarStrip *gStrip;
+
+// 从视图树里认出圈1 那条横条（写着「1人 / 下麦」「1只 / 在房」的那一栏）。
+//
+// 之前用「向上找宽度>半屏的容器」定位，结果抓到的是外层大容器，
+// 头像被贴到看不见的地方 —— 这就是圈1 没有头像的原因。
+// 这次改成：先找到写着「下麦」或「在房」的标签，
+// 再找**同时包含这些标签**的那个最近的公共父视图 —— 那才是这条横条本身。
+static UIView *TTVFindMemberBarIn(UIView *root, UIWindow *kw, int depth) {
+    if (!root || depth > 26) return nil;
+    if ([root isKindOfClass:[TTAvatarStrip class]]) return nil;
+    NSString *cn = NSStringFromClass([root class]);
+    if ([cn containsString:@"TTSPanel"]) return nil;
+
+    // 收集这一层里的「下麦 / 在房」标签
+    NSMutableArray<UILabel *> *marks = [NSMutableArray array];
+    for (UIView *sub in root.subviews) {
+        if (![sub isKindOfClass:[UILabel class]] || sub.hidden) continue;
+        NSString *t = ((UILabel *)sub).text;
+        if (![t isKindOfClass:[NSString class]] || !t.length) continue;
+        if ([t containsString:@"下麦"] || [t containsString:@"在房"]) [marks addObject:(UILabel *)sub];
+    }
+    if (marks.count) {
+        // 公共祖先：从第 0 个标签往上走，每步检查是不是也包含其它标签
+        UIView *p = marks.firstObject.superview;
+        for (int i = 0; i < 5 && p; i++) {
+            NSUInteger inside = 0;
+            for (UILabel *m in marks) {
+                if (m == p || [m isDescendantOfView:p]) inside++;
+            }
+            if (inside == marks.count) {
+                CGRect r = CGRectZero;
+                @try { r = [p convertRect:p.bounds toView:kw]; } @catch (NSException *e) { break; }
+                // 这条横条：横向铺开、不高、位置在房间中段
+                if (r.size.width > 120 && r.size.width <= kw.bounds.size.width - 4 &&
+                    r.size.height >= 18 && r.size.height <= 120 &&
+                    r.origin.y > kw.bounds.size.height * 0.30 &&
+                    r.origin.y < kw.bounds.size.height * 0.80) {
+                    return p;
+                }
+            }
+            p = p.superview;
+        }
+    }
+
+    for (UIView *sub in root.subviews) {
+        UIView *r = TTVFindMemberBarIn(sub, kw, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static void TTVSyncMemberBar(void) {
+    if (!IsInVoiceRoom() || gArrived.count == 0) {
+        if (gStrip) { [gStrip removeFromSuperview]; gStrip = nil; }
+        return;
+    }
+    UIWindow *kw = KeyWin();
+    if (!kw) return;
+    UIView *bar = TTVFindMemberBarIn(kw, kw, 0);
+    if (!bar) {
+        if (gStrip) { [gStrip removeFromSuperview]; gStrip = nil; }
+        return;
+    }
+    if (!gStrip) gStrip = [[TTAvatarStrip alloc] initWithFrame:CGRectZero];
+    if (gStrip.superview != bar) [bar addSubview:gStrip];
+
+    CGRect br = bar.bounds;
+    // 官方头像在左边，先量出它的右边缘，我们的头像紧挨着排
+    CGFloat x = 6;
+    for (UIView *sub in bar.subviews) {
+        if (![sub isKindOfClass:[UIImageView class]]) continue;
+        CGRect sr = sub.frame;
+        if (sr.origin.x < 60 && sr.size.width > 8 && sr.size.width <= 60) {
+            x = CGRectGetMaxX(sr) + 4;
+            break;
+        }
+    }
+    CGFloat right = br.size.width - 8;
+    // 右边两格文字（「N人 下麦」「N只 在房」）大约各占 60~70pt，让开它们
+    for (UIView *sub in bar.subviews) {
+        if (![sub isKindOfClass:[UILabel class]]) continue;
+        NSString *t = ((UILabel *)sub).text;
+        if (![t isKindOfClass:[NSString class]] || !t.length) continue;
+        if ([t containsString:@"下麦"] || [t containsString:@"在房"]) {
+            right = MIN(right, sub.frame.origin.x - 4);
+        }
+    }
+    if (right - x < 32) { x = 6; right = br.size.width - 8; }
+    gStrip.frame = CGRectMake(x, 1, MAX(32, right - x), MAX(18, br.size.height - 2));
+    gStrip.items = gArrived;
+    [bar bringSubviewToFront:gStrip];
+}
+
+// ---------------------------------------------------------------- v25 「复制信息」按钮
+//
+// 自动缓存删掉之后，进房名单只由你决定：在别人的主页点一下「复制信息」，
+// 这个人（uid / 昵称 / 头像 / 签名 / 会员 / 贵族）才会被收进名单。
+
+static UIButton *gCopyBtn;
+
+static UIViewController *TTVTopVC(void) {
+    UIWindow *kw = KeyWin();
+    UIViewController *vc = kw.rootViewController;
+    for (int i = 0; i < 6 && vc; i++) {
+        UIViewController *next = vc.presentedViewController;
+        if (!next) break;
+        vc = next;
+    }
+    for (int i = 0; i < 4 && vc; i++) {
+        if ([vc isKindOfClass:[UINavigationController class]])
+            vc = ((UINavigationController *)vc).visibleViewController;
+        else if ([vc isKindOfClass:[UITabBarController class]])
+            vc = ((UITabBarController *)vc).selectedViewController;
+        else break;
+    }
+    return vc;
+}
+
+static BOOL TTVTreeHasText(UIView *v, NSArray *texts, int depth) {
+    if (!v || depth < 0) return NO;
+    if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if ([t isKindOfClass:[NSString class]] && t.length <= 6) {
+            for (NSString *x in texts) if ([t isEqualToString:x]) return YES;
+        }
+    }
+    if ([v isKindOfClass:[UIButton class]]) {
+        NSString *t = [((UIButton *)v) titleForState:UIControlStateNormal];
+        if ([t isKindOfClass:[NSString class]] && t.length <= 6) {
+            for (NSString *x in texts) if ([t isEqualToString:x]) return YES;
+        }
+    }
+    for (UIView *sub in v.subviews) {
+        if (TTVTreeHasText(sub, texts, depth - 1)) return YES;
+    }
+    return NO;
+}
+
+static void TTVToast(NSString *msg) {
+    UIWindow *kw = KeyWin();
+    if (!kw || !msg.length) return;
+    UILabel *l = [UILabel new];
+    l.text = msg;
+    l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    l.textColor = [UIColor whiteColor];
+    l.textAlignment = NSTextAlignmentCenter;
+    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.80];
+    l.layer.cornerRadius = 9;
+    l.layer.cornerCurve = kCACornerCurveContinuous;
+    l.clipsToBounds = YES;
+    l.numberOfLines = 2;
+    CGSize sz = [msg sizeWithAttributes:@{NSFontAttributeName: l.font}];
+    CGFloat w = MIN(kw.bounds.size.width - 60, MAX(140, sz.width + 32));
+    l.frame = CGRectMake((kw.bounds.size.width - w) / 2.0,
+                         kw.bounds.size.height * 0.62, w, 38);
+    l.alpha = 0;
+    [kw addSubview:l];
+    [UIView animateWithDuration:0.16 animations:^{ l.alpha = 1; } completion:^(BOOL f) {
+        [UIView animateWithDuration:0.30 delay:1.15 options:0 animations:^{ l.alpha = 0; }
+                         completion:^(BOOL f2) { [l removeFromSuperview]; }];
+    }];
+}
+
+static void TTVDoCopyProfile(void) {
+    UIViewController *vc = TTVTopVC();
+    id user = vc ? TTVFindUserModel(vc, 3) : nil;
+    uint64_t uid = user ? (uint64_t)TTVLLAt(user, @[@"uid", @"userId", @"uid64"]) : 0;
+    NSString *nick = user ? TTVStrAt(user, @[@"nickName", @"nickname", @"nick", @"name"]) : nil;
+
+    if (!uid || !nick.length || nick.length > 40) {
+        TTVToast(@"没读到这个人，稍等一下再点");
+        TLog(ChStat, @"复制信息失败：uid=%llu nick=%@ model=%@", uid, nick ?: @"-",
+             user ? NSStringFromClass([user class]) : @"无");
+        return;
+    }
+    if (uid == tt_myUid()) {
+        TTVToast(@"这是你自己的主页，不用复制");
+        return;
+    }
+
+    NSString *sig = TTVStrAt(user, @[@"signature", @"sign", @"intro", @"desc"]);
+    NSString *icon = TTVStrAt(user, @[@"icon", @"headIcon", @"avatar", @"faceUrl",
+                                         @"headUrl", @"portrait", @"avatarUrl"]);
+    NSInteger vip = (NSInteger)TTVLLAt(user, @[@"vipLevel", @"svipLevel", @"superPlayerLevel"]);
+    NSInteger noble = (NSInteger)TTVLLAt(user, @[@"nobleLevel", @"nobilityLevel"]);
+    if (!noble) {
+        @try {
+            id v = [user valueForKeyPath:@"nobilityInfo.level"];
+            if ([v respondsToSelector:@selector(integerValue)]) noble = [v integerValue];
+        } @catch (NSException *e) {}
+    }
+
+    GuestCacheLoad();
+    BOOL had = (gGuestMap[@(uid)] != nil);
+    GuestCachePut(uid, nick, sig, icon, vip, noble);
+    TTVToast(had ? [NSString stringWithFormat:@"已更新：%@", nick]
+                 : [NSString stringWithFormat:@"已加入名单：%@", nick]);
+}
+
+static void TTVSyncCopyButton(void) {
+    UIViewController *vc = TTVTopVC();
+    if (!vc || !vc.view) { gCopyBtn.hidden = YES; return; }
+
+    id user = TTVFindUserModel(vc, 3);
+    uint64_t uid = user ? (uint64_t)TTVLLAt(user, @[@"uid", @"userId", @"uid64"]) : 0;
+    NSString *nick = user ? TTVStrAt(user, @[@"nickName", @"nickname", @"nick", @"name"]) : nil;
+    uint64_t me = tt_myUid();
+
+    BOOL other = (uid && (!me || uid != me));
+    if (!other) {
+        // 兜底：页面上有「关注 / + 关注」而 uid 没读到时，也算别人的主页
+        other = TTVTreeHasText(vc.view, @[@"关注", @"+ 关注", @"已关注", @"+关注"], 6);
+        if (other && !uid) {
+            // 没有 uid 就复制不了，等模型到了再说
+            gCopyBtn.hidden = YES;
+            return;
+        }
+    }
+    if (!other || !nick.length || nick.length > 40) { gCopyBtn.hidden = YES; return; }
+
+    NSString *cn = NSStringFromClass([vc class]);
+    if ([cn containsString:@"PersonalCenter"] || [cn containsString:@"Login"]) {
+        gCopyBtn.hidden = YES;
+        return;
+    }
+
+    if (!gCopyBtn) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:@"复制信息" forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        b.backgroundColor = [UIColor colorWithRed:0.145 green:0.388 blue:0.922 alpha:0.94];
+        b.layer.cornerRadius = 15;
+        b.layer.cornerCurve = kCACornerCurveContinuous;
+        TTVTapTarget *tg = [TTVTapTarget new];
+        tg.onTap = ^{ TTVDoCopyProfile(); };
+        [b addTarget:tg action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+        objc_setAssociatedObject(b, "ttv_copy_target", tg, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        gCopyBtn = b;
+    }
+    if (gCopyBtn.superview != vc.view) {
+        [gCopyBtn removeFromSuperview];
+        [vc.view addSubview:gCopyBtn];
+    }
+    CGFloat top = 0;
+    if (@available(iOS 11.0, *)) top = vc.view.safeAreaInsets.top;
+    gCopyBtn.frame = CGRectMake(vc.view.bounds.size.width - 92, MAX(top + 8, 44), 82, 30);
+    [vc.view bringSubviewToFront:gCopyBtn];
+    gCopyBtn.hidden = NO;
+}
+
 static void TTVTickBody(void) {
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
     UIWindow *w = KeyWin();
@@ -6714,6 +7356,15 @@ static void TTVTickBody(void) {
 
     if (gAvatarBadgeOn) TTVUpdateAvatarBadge(gAvatarFoundView);
     else { gAvMemberView.hidden = YES; gAvNobleView.hidden = YES; }
+
+    // 房间成员条头像：只在房间里才找，别在广场也去翻树
+    @try { TTVSyncMemberBar(); } @catch (NSException *e) {}
+
+    // 「复制信息」按钮：对象图遍历稍重，三拍查一次（约 1.2 秒）
+    static NSInteger tickN;
+    if (++tickN % 3 == 0) {
+        @try { TTVSyncCopyButton(); } @catch (NSException *e) {}
+    }
 
     if (!gSideBtn) return;
     UIView *a = gSideAnchor;
@@ -6765,6 +7416,8 @@ __attribute__((constructor)) static void TTVInit(void) {
         NSInteger build = [u integerForKey:@"ttvc_build"];
         if (build != kBuildNo) {
             [u setInteger:kBuildNo forKey:@"ttvc_build"];
+            // v25：自动缓存那套已经删了，旧的「看过的人」名单一并清掉
+            [u removeObjectForKey:V18_GUEST_KEY];
             [u synchronize];
             TLog(ChCore, @"首次运行 v%ld，功能开关已载入", (long)kBuildNo);
         }
@@ -6794,8 +7447,6 @@ __attribute__((constructor)) static void TTVInit(void) {
         @catch (NSException *e) { TLog(ChSplash, @"开屏接管异常 %@", e.reason); }
         @try { InstallWindowLongPress(); }
         @catch (NSException *e) { TLog(ChCore, @"长按接管异常 %@", e.reason); }
-        @try { InstallGuestCacheHook(); }
-        @catch (NSException *e) { TLog(ChStat, @"观众缓存异常 %@", e.reason); }
         @try { InstallGuestEngine(); }
         @catch (NSException *e) { TLog(ChStat, @"进房引擎启动异常 %@", e.reason); }
         @try { InstallProfileTicker(); }
