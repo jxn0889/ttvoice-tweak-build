@@ -28,6 +28,7 @@ jobs:
             -miphoneos-version-min=13.0 \
             -isysroot "$SDK" \
             -framework UIKit -framework Foundation \
+            -framework QuartzCore -framework CoreGraphics \
             TTVoiceTweak.m TTVKeychain.m -o TTVoiceTweak.dylib
           file TTVoiceTweak.dylib
           lipo -info TTVoiceTweak.dylib
@@ -37,13 +38,6 @@ jobs:
           echo "--- 校验：不得链接 Security.framework ---"
           if otool -L TTVoiceTweak.dylib | grep -q Security.framework; then echo "ERROR: 仍链接 Security"; exit 1; fi
           echo "OK: 未链接 Security"
-          echo "--- ad-hoc 签名 dylib（iOS 要求每个 Mach-O 都有签名，否则 dyld 拒载）---"
-          codesign --force --sign - --timestamp=none TTVoiceTweak.dylib
-          codesign -dv TTVoiceTweak.dylib 2>&1 | head -5
-          if ! otool -l TTVoiceTweak.dylib | grep -q LC_CODE_SIGNATURE; then
-            echo "ERROR: dylib 没有 LC_CODE_SIGNATURE"; exit 1
-          fi
-          echo "OK: dylib 已 ad-hoc 签名"
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
