@@ -1,5 +1,17 @@
 //
-//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v16
+//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v18
+//
+//  v18 相对 v17 的变化：
+//    1. 新增「钱包」页：伪T豆 / 红钻余额（本地）、本地送礼 + 本地礼物特效、
+//       用伪T豆购买贵族爵位与神秘人（全部只在本机显示，不碰服务器）。
+//    2. 新增本地进房：观众来自浏览过的真实主页缓存（自动采集，自己不算），
+//       人数自己填，按缓存随机依次进场，公屏飘屏 + 房间 HUD 名单。
+//    3. 新增房间 HUD：余额 / 在线人数 / 抱上麦 / 给管理员 / 闭麦 / 开麦，全是本地状态。
+//    4. 修广告：不再只是「不显示」，而是把 TT 自己的开屏加载入口与 CSJ 的 5 秒超时一起掐掉。
+//    5. 修长按：改用 -[UIWindow sendEvent:] 判定，不再挂手势识别器（一闪就没 + 卡死的根因）；
+//       面板窗口改为建一次复用，不再反复 alloc/释放 UIWindow。
+//    6. 修会员/贵族图标：补 imageNamed:inBundle:compatibleWithTraitCollection: 这条 Swift 路径，
+//       并把「自绘徽章 / 自绘贵族卡」浮层在升级时强制关掉，让原生图标露出来。
 //
 //  v13 相对 v12 的变化：
 //    1. 功能从 3 个扩到 11 个，全部表驱动（kFeat[] 一张表决定面板、开关、日志通道）。
@@ -1213,6 +1225,7 @@ static NSInteger gFakeBubble = -2;   // 聊天气泡
 static NSInteger gFakeCare = -2;     // 特别关心
 static NSString *gFakeID;            // TT号 / ID
 static IMP gOrigImageNamed;          // 原始 +[UIImage imageNamed:]
+static IMP gOrigImageNamedTrait;     // 原始 +[UIImage imageNamed:inBundle:compatibleWithTraitCollection:]
 static NSUInteger gLookTextHits;
 
 static void LookSetInt(NSString *key, NSInteger v) {
@@ -1560,39 +1573,78 @@ static void ApplyLookVisible(void) {
 
 static NSUInteger gImgSwapHits;
 
-static id TTVImageNamed(id self, SEL _cmd, NSString *name) {
-    // 这里不是「用自己画的图盖掉 TT 的图」，而是把 TT 的图标名换成 TT 自己的另一张图：
-    // 未开通 → 已开通、低等级 → 目标等级。这样主页、房间、公屏上原本该显示图标的位置
-    // 会显示真正的会员/贵族图标，尺寸与样式跟原生完全一致。
-    if (gLookTextOn && name.length && name.length < 64) {
-        NSString *n = [name lowercaseString];
-        NSString *target = nil;
+static NSString *TTVImageTarget(NSString *name) {
+    if (!gLookTextOn || !name.length || name.length >= 64) return nil;
+    NSString *n = [name lowercaseString];
+    NSString *target = nil;
 
-        if (gLookMember >= 1 &&
-            ([n containsString:@"superplayer"] || [n containsString:@"super_player"])) {
-            target = (gLookMember == TTMemberSuperPlayer) ? @"ic_profile_superplayer_lv8"
-                                                          : @"img_personal_info_vip_lv8_s";
-        } else if (gLookMember >= 2 && [n containsString:@"vip_lv"]) {
-            target = @"img_personal_info_vip_lv8_s";
-        } else if (gLookNoble > 0 && [n containsString:@"noble"]) {
-            NSInteger lv = gLookNoble > 9 ? 9 : gLookNoble;
-            target = [n containsString:@"big_noble"]
-                        ? [NSString stringWithFormat:@"big_noble_%ld", (long)lv]
-                        : [NSString stringWithFormat:@"noble_%ld", (long)lv];
-        } else if (gLookMystery && [n containsString:@"mystery"] && [n containsString:@"no"]) {
-            target = @"ic_mysterymen_medal";
+    if (gLookMember >= 1 &&
+        ([n containsString:@"superplayer"] || [n containsString:@"super_player"])) {
+        target = (gLookMember == TTMemberSuperPlayer) ? @"ic_profile_superplayer_lv8"
+                                                      : @"img_personal_info_vip_lv8_s";
+    } else if (gLookMember >= 1 && [n containsString:@"vip_lv"]) {
+        // 超级玩家 / SVIP / 年费：全部映射到最高档那张，位图尺寸与原生一致
+        target = (gLookMember == TTMemberSuperPlayer) ? @"ic_profile_superplayer_lv8"
+                                                      : @"img_personal_info_vip_lv8_s";
+    } else if (gLookMember >= 1 && [n containsString:@"room_vip"]) {
+        target = @"img_room_vip_lv8";
+    } else if (gLookMember >= 1 && [n containsString:@"public_screen_vip"]) {
+        target = @"img_room_public_screen_vip_lv8";
+    } else if (gLookNoble > 0 && [n containsString:@"noble"]) {
+        NSInteger lv = gLookNoble > 9 ? 9 : gLookNoble;
+        if ([n containsString:@"big_noble"]) {
+            target = [NSString stringWithFormat:@"big_noble_%ld", (long)lv];
+        } else if ([n containsString:@"no"] || [n containsString:@"0_5"]) {
+            target = [NSString stringWithFormat:@"noble_%ld", (long)lv];
+        } else {
+            target = [NSString stringWithFormat:@"noble_%ld", (long)lv];
         }
+    } else if (gLookMystery && [n containsString:@"mystery"]) {
+        if ([n containsString:@"medal"])      target = @"ic_mysterymen_medal";
+        else if ([n containsString:@"card"])  target = @"ic_mysterymen_personal_card";
+        else if ([n containsString:@"person"])target = @"img_mysterymen_person";
+        else if ([n containsString:@"title"]) target = @"img_mysterymen_personal_title";
+        else if ([n containsString:@"head"])  target = @"head_mysterymen";
+        else if ([n containsString:@"no"])    target = @"ic_mysterymen_medal";
+    }
 
-        if (target.length && ![target.lowercaseString isEqualToString:n]) {
-            UIImage *img = LookRealImage(target);
-            if (img) {
-                gImgSwapHits++;
-                if (gImgSwapHits <= 16) TLog(ChLook, @"图标 %@ → %@", name, target);
-                return img;
-            }
+    if (target.length && ![target.lowercaseString isEqualToString:n]) return target;
+    return nil;
+}
+
+static id TTVImageNamed(id self, SEL _cmd, NSString *name) {
+    // 不是「用自己画的图盖掉 TT 的图」，而是把 TT 的图标名换成 TT 自己的另一张图：
+    // 未开通 → 已开通、低等级 → 目标等级。主屏、个人卡、房间公屏、麦位上的尺寸与样式跟原生完全一致。
+    NSString *target = TTVImageTarget(name);
+    if (target.length) {
+        UIImage *img = LookRealImage(target);
+        if (img) {
+            gImgSwapHits++;
+            if (gImgSwapHits <= 16) TLog(ChLook, @"图标 %@ → %@", name, target);
+            return img;
         }
     }
     return ((id (*)(id, SEL, NSString *))gOrigImageNamed)(self, _cmd, name);
+}
+
+// Swift / 新代码大量走 imageNamed:inBundle:compatibleWithTraitCollection:，
+// 只挂 imageNamed: 会漏掉一整条路径 —— 这就是之前「主页还是没换成 TT 图标」的主因。
+static id TTVImageNamedTrait(id self, SEL _cmd, NSString *name, NSBundle *bundle,
+                             UITraitCollection *tc) {
+    NSString *target = TTVImageTarget(name);
+    if (target.length) {
+        UIImage *img = LookRealImage(target);
+        if (img) {
+            gImgSwapHits++;
+            if (gImgSwapHits <= 16) TLog(ChLook, @"图标(inBundle) %@ → %@", name, target);
+            return img;
+        }
+    }
+    if (gOrigImageNamedTrait) {
+        return ((id (*)(id, SEL, NSString *, NSBundle *, UITraitCollection *))gOrigImageNamedTrait)
+                    (self, _cmd, name, bundle, tc);
+    }
+    return nil;
 }
 
 static void InstallFakeBool(Class c, const char *selName, BOOL (^want)(void)) {
@@ -1685,6 +1737,18 @@ static void InstallLookHooks(void) {
         method_setImplementation(m, (IMP)TTVImageNamed);
         gHookOK++;
     } else gHookMiss++;
+
+    // 第二条路径：Swift 的 UIImage(named:in:compatibleWith:)
+    SEL traitSel = sel_registerName("imageNamed:inBundle:compatibleWithTraitCollection:");
+    Method tm = img ? class_getClassMethod(img, traitSel) : NULL;
+    if (tm) {
+        gOrigImageNamedTrait = (IMP)method_getImplementation(tm);
+        method_setImplementation(tm, (IMP)TTVImageNamedTrait);
+        gHookOK++;
+        TLog(ChLook, @"图标 hook：imageNamed: + inBundle:compatibleWithTraitCollection:");
+    } else {
+        gHookMiss++;
+    }
 
     TLog(ChLook, @"外观 hook：会员=%@ 贵族=%@ 神秘人=%@ 浮层=%@",
          gLookMember == 0 ? @"关" : (gLookMember == 1 ? @"超级玩家" :
@@ -2418,7 +2482,7 @@ static void InstallAllHooks(void) {
     if (gInstallRunning) return;
     gInstallRunning = YES;
     @autoreleasepool {
-        TLog(ChScan, @"===== 开始安装 hooks (v15) =====");
+        TLog(ChScan, @"===== 开始安装 hooks (v18) =====");
         @try { InstallMsgHooks(); }      @catch (NSException *e) { TLog(ChScan, @"消息 hook 异常 %@", e.reason); }
         @try { InstallGiftStatHooks(); } @catch (NSException *e) { TLog(ChScan, @"礼物统计 hook 异常 %@", e.reason); }
         @try { InstallGiftHooks(); }     @catch (NSException *e) { TLog(ChScan, @"礼物 hook 异常 %@", e.reason); }
@@ -2669,6 +2733,48 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
     return row;
 }
 
+
+// ===== v18 本地模块：给面板页用的前向声明（真实现在文件末尾）=====
+// 面板类在文件前半部分，看不到末尾那些 static 变量，只能通过函数访问。
+static NSString *FmtNum(NSInteger v);
+static NSString *FmtShort(NSInteger v);
+
+static NSInteger WalletCoins(void);
+static NSInteger WalletDiamond(void);
+static void      WalletSetCoins(NSInteger v);
+static void      WalletSetDiamond(NSInteger v);
+static void      WalletTopUp(void);
+static void      WalletClearAll(void);
+
+static NSString *WalletGiftName(void);
+static NSInteger WalletGiftPrice(void);
+static NSInteger WalletRankPrice(NSInteger lv);
+static int       WalletGiftCount(void);
+static NSString *WalletGiftTitle(int idx);
+static BOOL      WalletSendGift(int idx, NSInteger count);
+
+static NSString *WalletRankLine(void);
+static NSString *WalletMysteryLine(void);
+static BOOL      WalletBuyRank(NSInteger lv);
+static BOOL      WalletBuyMystery(NSInteger days, NSInteger cost);
+static void      WalletMysteryOff(void);
+static void      WalletResetNobleValue(void);
+static void      WalletResetNobleDays(NSInteger d);
+
+static NSString *WalletGuestStat(void);
+static BOOL      WalletStartGuests(NSInteger n);
+static void      WalletStopGuests(void);
+static void      WalletClearGuests(void);
+static void      WalletClearCache(void);
+static NSInteger WalletGuestCacheCount(void);
+
+static BOOL      WalletHudVisible(void);
+static void      WalletSetHud(BOOL on);
+
+// 送礼页的当前选择（面板与末尾实现共用）
+static NSInteger gWalletGiftIdx = 0;
+static NSInteger gWalletGiftCount = 1;
+
 #pragma mark - 面板
 
 #pragma mark - 面板（独立窗口，不再用 present，避免盖在房间窗口下面）
@@ -2678,6 +2784,8 @@ static void HidePanel(void);
 @interface TTSPanelVC : UIViewController <UIGestureRecognizerDelegate>
 @property (nonatomic, copy)   void (^sheetSave)(NSString *text, NSInteger idx);
 @property (nonatomic, assign) NSInteger sheetSel;
+- (UIView *)buildWalletPage;
+- (void)refreshWalletRows;
 @end
 
 @implementation TTSPanelVC {
@@ -2685,6 +2793,7 @@ static void HidePanel(void);
     UIView *_pageFunc;
     UIView *_pageFake;
     UIView *_pageLook;
+    UIView *_pageWallet;
     UIView *_pageLog;
     UITextView *_tv;
     UILabel *_stat;
@@ -2726,7 +2835,7 @@ static void HidePanel(void);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
-    UILabel *title = RowLabel(@"TT 增强 v17", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    UILabel *title = RowLabel(@"TT 增强 v18", 17, UIFontWeightSemibold, [UIColor labelColor]);
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:title];
 
@@ -2758,7 +2867,7 @@ static void HidePanel(void);
     refresh.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:refresh];
 
-    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"伪装", @"外观", @"日志"]];
+    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"伪装", @"外观", @"钱包", @"日志"]];
     _seg.selectedSegmentIndex = 0;
     [_seg addTarget:self action:@selector(onSeg:) forControlEvents:UIControlEventValueChanged];
     _seg.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2767,10 +2876,12 @@ static void HidePanel(void);
     _pageFunc = [self buildFuncPage];
     _pageFake = [self buildFakePage];
     _pageLook = [self buildLookPage];
+    _pageWallet = [self buildWalletPage];
     _pageLog  = [self buildLogPage];
     [self.view addSubview:_pageFunc];
     [self.view addSubview:_pageFake];
     [self.view addSubview:_pageLook];
+    [self.view addSubview:_pageWallet];
     [self.view addSubview:_pageLog];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -2801,7 +2912,7 @@ static void HidePanel(void);
         [_seg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [_seg.heightAnchor constraintEqualToConstant:32],
     ]];
-    for (UIView *p in @[_pageFunc, _pageFake, _pageLook, _pageLog]) {
+    for (UIView *p in @[_pageFunc, _pageFake, _pageLook, _pageWallet, _pageLog]) {
         [cs addObjectsFromArray:@[
             [p.topAnchor constraintEqualToAnchor:_seg.bottomAnchor constant:8],
             [p.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
@@ -2813,10 +2924,12 @@ static void HidePanel(void);
 
     _pageFake.hidden = YES;
     _pageLook.hidden = YES;
+    _pageWallet.hidden = YES;
     _pageLog.hidden = YES;
 
     [self refreshFakeRows];
     [self refreshLookRows];
+    [self refreshWalletRows];
     dispatch_async(dispatch_get_main_queue(), ^{ [self onRefresh]; });
 }
 
@@ -2852,6 +2965,7 @@ static void HidePanel(void);
     ApplyLookVisible();
     [self refreshFakeRows];
     [self refreshLookRows];
+    [self refreshWalletRows];
     [self closeSheet];
     TLog(ChCore, @"功能配置已恢复默认");
 }
@@ -2860,6 +2974,7 @@ static void HidePanel(void);
     ResetFakeConfig();
     [self refreshFakeRows];
     [self refreshLookRows];
+    [self refreshWalletRows];
     ApplyStatVisible();
     ApplyLookVisible();
     [self closeSheet];
@@ -3543,10 +3658,11 @@ static void HidePanel(void);
 
 - (void)showLog:(TTLogCh)ch {
     _filter = ch;
-    _seg.selectedSegmentIndex = 3;
+    _seg.selectedSegmentIndex = 4;
     _pageFunc.hidden = YES;
     _pageFake.hidden = YES;
     _pageLook.hidden = YES;
+    _pageWallet.hidden = YES;
     _pageLog.hidden = NO;
     [self updateChips];
     [self refreshLogText];
@@ -3557,10 +3673,12 @@ static void HidePanel(void);
     _pageFunc.hidden = (i != 0);
     _pageFake.hidden = (i != 1);
     _pageLook.hidden = (i != 2);
-    _pageLog.hidden  = (i != 3);
+    _pageWallet.hidden = (i != 3);
+    _pageLog.hidden  = (i != 4);
     if (i == 1) [self refreshFakeRows];
     if (i == 2) [self refreshLookRows];
-    if (i == 3) [self refreshLogText];
+    if (i == 3) [self refreshWalletRows];
+    if (i == 4) [self refreshLogText];
 }
 
 - (void)onChip:(UIButton *)b {
@@ -3749,12 +3867,300 @@ static void HidePanel(void);
     TLog(ChCore, @"完整日志已复制到剪贴板");
 }
 
+#pragma mark 钱包页（v18 本地消费）
+
+- (UILabel *)walletHint:(NSString *)t {
+    UILabel *l = RowLabel(t, 11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+    l.numberOfLines = 0;
+    return l;
+}
+
+- (UIView *)buildWalletPage {
+    UIScrollView *sv = [UIScrollView new];
+    sv.alwaysBounceVertical = YES;
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIStackView *stack = [UIStackView new];
+    stack.tag = 9200;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [sv addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:sv.topAnchor constant:12],
+        [stack.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:sv.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-24],
+    ]];
+    return sv;
+}
+
+- (void)refreshWalletRows {
+    UIScrollView *sv = (UIScrollView *)_pageWallet;
+    if (![sv isKindOfClass:[UIScrollView class]]) return;
+    UIStackView *stack = (UIStackView *)[sv viewWithTag:9200];
+    if (![stack isKindOfClass:[UIStackView class]]) return;
+
+    for (UIView *v in [stack.arrangedSubviews copy]) {
+        [stack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    [stack addArrangedSubview:Card(@"本地钱包 · 不联网", @[
+        RowLabel([NSString stringWithFormat:@"伪T豆    %@", FmtNum(WalletCoins())],
+                 16, UIFontWeightSemibold, [UIColor labelColor]),
+        RowLabel([NSString stringWithFormat:@"红钻      %@", FmtNum(WalletDiamond())],
+                 16, UIFontWeightSemibold, [UIColor labelColor]),
+        [self walletHint:@"这两个数字只存在这台手机上。T豆不是真钱，加多少都不扣款，"
+                          @"送礼也不产生任何真实消费。"],
+        ButtonRow(@"修改伪T豆数量…", self, @selector(onWalletEditCoin)),
+        ButtonRow(@"修改红钻数量…", self, @selector(onWalletEditDiamond)),
+        ButtonRow(@"+10,000 伪T豆 / +1,000 红钻（本地加）", self, @selector(onWalletTopUp)),
+        ButtonRow(@"清零本地余额", self, @selector(onWalletClear)),
+    ]));
+
+    [stack addArrangedSubview:Card(@"本地送礼", @[
+        RowLabel([NSString stringWithFormat:@"已选：%@   单价 %@ T豆   ×%ld",
+                  WalletGiftName(), FmtNum(WalletGiftPrice()), (long)gWalletGiftCount],
+                 13, UIFontWeightMedium, [UIColor labelColor]),
+        [self walletHint:@"房间右下角打开 HUD 后再送，特效会叠在房间画面上。"
+                          @"整段动画在本机渲染，不发送给任何人。"],
+        ButtonRow(@"选择礼物…", self, @selector(onWalletPickGift)),
+        ButtonRow(@"修改连击数量…", self, @selector(onWalletEditCount)),
+        ButtonRow(@"送出（扣伪T豆 + 播本地特效）", self, @selector(onWalletSend)),
+    ]));
+
+    [stack addArrangedSubview:Card(@"贵族特权 · 伪T豆购买", @[
+        RowLabel(WalletRankLine(), 13, UIFontWeightMedium, [UIColor labelColor]),
+        [self walletHint:@"买完只在本机显示：主页头像旁、贵族卡、称号位会跟着变。"
+                          @"服务器没有你的贵族记录，别人看不到，专属礼物/折扣也不会真的生效。"],
+        ButtonRow(@"购买 / 升级爵位…", self, @selector(onWalletBuyRank)),
+        ButtonRow(@"重设贵族值", self, @selector(onWalletResetRankValue)),
+        ButtonRow(@"重设剩余天数…", self, @selector(onWalletResetRankDays)),
+    ]));
+
+    [stack addArrangedSubview:Card(@"神秘人特权 · 伪T豆购买", @[
+        RowLabel(WalletMysteryLine(), 13, UIFontWeightMedium, [UIColor labelColor]),
+        [self walletHint:@"开通后主页、个人卡、房间名片上会显示神秘人标识与等级，同样只在本机。"],
+        ButtonRow(@"购买 7 天（3,000 T豆）", self, @selector(onWalletMystery7)),
+        ButtonRow(@"购买 30 天（10,000 T豆）", self, @selector(onWalletMystery30)),
+        ButtonRow(@"关闭神秘人身份", self, @selector(onWalletMysteryOff)),
+    ]));
+
+    [stack addArrangedSubview:Card(@"本地进房 · 真实主页缓存", @[
+        RowLabel(WalletGuestStat(), 12.5, UIFontWeightRegular, [UIColor secondaryLabelColor]),
+        [self walletHint:@"观众全部来自你浏览过的别人主页（自动缓存，自己主页不算）。"
+                          @"人数自己填，来的人按缓存随机取，1~2.5 秒一个，"
+                          @"只在本地公屏飘屏和 HUD 名单里出现。"],
+        ButtonRow(@"设定进房人数并开始…", self, @selector(onWalletGuestCount)),
+        ButtonRow(@"再放 10 个进来", self, @selector(onWalletGuestStart)),
+        ButtonRow(@"停止进房", self, @selector(onWalletGuestStop)),
+        ButtonRow(@"清空观众缓存", self, @selector(onWalletGuestClear)),
+    ]));
+
+    [stack addArrangedSubview:Card(@"房间 HUD", @[
+        [self walletHint:@"房间右下角一个小胶囊：余额 + 在线人数。点开就能抱上麦、给管理员、"
+                          @"闭麦、开麦，状态只在本机。插件面板本身：长按屏幕 0.75 秒。"],
+        SwitchRow(@"显示房间 HUD", @"不碰服务器，只改本机显示", WalletHudVisible(), 9301,
+                  self, @selector(onWalletSwitch:)),
+        ButtonRow(@"刷新 HUD", self, @selector(onWalletRefreshHud)),
+    ]));
+}
+
+- (void)onWalletEditCoin {
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"伪T豆数量"
+                     sub:@"只存本机；T豆不是真钱，改多少都不会产生真实消费"
+                    text:[NSString stringWithFormat:@"%ld", (long)WalletCoins()]
+                 numeric:YES choices:nil selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSString *v = [t stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        WalletSetCoins(v.length ? (NSInteger)[v longLongValue] : 0);
+        TLog(ChLook, @"伪T豆改为 %@", FmtNum(WalletCoins()));
+        [ws refreshWalletRows];
+    }];
+}
+
+- (void)onWalletEditDiamond {
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"红钻数量"
+                     sub:@"只存本机；红钻不是真钱，改多少都不会产生真实消费"
+                    text:[NSString stringWithFormat:@"%ld", (long)WalletDiamond()]
+                 numeric:YES choices:nil selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSString *v = [t stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        WalletSetDiamond(v.length ? (NSInteger)[v longLongValue] : 0);
+        TLog(ChLook, @"红钻改为 %@", FmtNum(WalletDiamond()));
+        [ws refreshWalletRows];
+    }];
+}
+
+- (void)onWalletTopUp {
+    WalletTopUp();
+    [self refreshWalletRows];
+}
+
+- (void)onWalletClear {
+    WalletClearAll();
+    [self refreshWalletRows];
+}
+
+- (void)onWalletPickGift {
+    NSMutableArray *names = [NSMutableArray array];
+    int n = WalletGiftCount();
+    for (int i = 0; i < n; i++) {
+        NSString *row = WalletGiftTitle(i);
+        if (row.length) [names addObject:row];
+    }
+    if (!names.count) return;
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"选择礼物"
+                     sub:@"全部本地渲染；不会真的送给谁"
+                    text:nil numeric:NO choices:names selected:gWalletGiftIdx
+                  onSave:^(NSString *t, NSInteger idx) {
+        gWalletGiftIdx = idx;
+        TLog(ChStat, @"已选礼物：%@", WalletGiftName());
+        [ws refreshWalletRows];
+    }];
+}
+
+- (void)onWalletEditCount {
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"连击数量"
+                     sub:@"送几个，按单价累加扣伪T豆（1~999）"
+                    text:[NSString stringWithFormat:@"%ld", (long)gWalletGiftCount]
+                 numeric:YES choices:nil selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSInteger n = [t integerValue];
+        if (n < 1) n = 1;
+        if (n > 999) n = 999;
+        gWalletGiftCount = n;
+        [ws refreshWalletRows];
+    }];
+}
+
+- (void)onWalletSend {
+    if (WalletSendGift((int)gWalletGiftIdx, gWalletGiftCount)) {
+        [self refreshWalletRows];
+    } else {
+        TLog(ChStat, @"伪T豆不够：这一单要 %@",
+             FmtNum(WalletGiftPrice() * gWalletGiftCount));
+    }
+}
+
+- (void)onWalletBuyRank {
+    NSMutableArray *names = [NSMutableArray array];
+    for (int i = 1; i < kLookNobleTitleCount; i++) {
+        NSString *mark = (gLookNoble >= i) ? @"  · 已拥有" : @"";
+        [names addObject:[NSString stringWithFormat:@"%@   %@ T豆%@",
+                          LookNobleTitle(i), FmtNum(WalletRankPrice(i)), mark]];
+    }
+    if (!names.count) return;
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"购买爵位"
+                     sub:@"扣伪T豆；只在本机显示，不会真的开通贵族"
+                    text:nil numeric:NO choices:names selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSInteger lv = idx + 1;
+        if (WalletBuyRank(lv)) {
+            TLog(ChLook, @"本机已升到 %@", LookNobleTitle(lv));
+        } else {
+            TLog(ChLook, @"升 %@ 没成功：伪T豆不够，或已经是同级 / 更高",
+                 LookNobleTitle(lv));
+        }
+        [ws refreshWalletRows];
+    }];
+}
+
+- (void)onWalletResetRankValue {
+    WalletResetNobleValue();
+    [self refreshWalletRows];
+}
+
+- (void)onWalletResetRankDays {
+    __weak typeof(self) ws = self;
+    [self sheetWithTitle:@"剩余天数"
+                     sub:@"贵族卡上显示的剩余时间（0~3650）"
+                    text:[NSString stringWithFormat:@"%ld", (long)gLookNobleDays]
+                 numeric:YES choices:nil selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSInteger d = [t integerValue];
+        if (d < 0) d = 0;
+        if (d > 3650) d = 3650;
+        WalletResetNobleDays(d);
+        [ws refreshWalletRows];
+    }];
+}
+
+- (void)onWalletMystery7 {
+    if (WalletBuyMystery(7, 3000)) TLog(ChLook, @"本机已开通神秘人 7 天");
+    else TLog(ChLook, @"伪T豆不够，买不了神秘人");
+    [self refreshWalletRows];
+}
+
+- (void)onWalletMystery30 {
+    if (WalletBuyMystery(30, 10000)) TLog(ChLook, @"本机已开通神秘人 30 天");
+    else TLog(ChLook, @"伪T豆不够，买不了神秘人");
+    [self refreshWalletRows];
+}
+
+- (void)onWalletMysteryOff {
+    WalletMysteryOff();
+    [self refreshWalletRows];
+}
+
+- (void)onWalletGuestCount {
+    __weak typeof(self) ws = self;
+    NSInteger cap = WalletGuestCacheCount();
+    [self sheetWithTitle:@"进房人数"
+                     sub:[NSString stringWithFormat:@"缓存里现在有 %ld 位；不够会循环取", (long)cap]
+                    text:@"10" numeric:YES choices:nil selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSInteger n = [t integerValue];
+        if (n < 1) n = 1;
+        if (n > 500) n = 500;
+        if (WalletStartGuests(n)) TLog(ChStat, @"本地进房：%ld 人", (long)n);
+        else TLog(ChStat, @"缓存为空，先去看几个别人的主页再回来");
+        [ws refreshWalletRows];
+    }];
+}
+
+- (void)onWalletGuestStart {
+    if (!WalletStartGuests(10)) TLog(ChStat, @"缓存为空，先去看几个别人的主页再回来");
+    else TLog(ChStat, @"本地进房：再放 10 个");
+    [self refreshWalletRows];
+}
+
+- (void)onWalletGuestStop {
+    WalletStopGuests();
+    [self refreshWalletRows];
+}
+
+- (void)onWalletGuestClear {
+    WalletClearCache();
+    [self refreshWalletRows];
+}
+
+- (void)onWalletSwitch:(UISwitch *)sw {
+    if (sw.tag == 9301) WalletSetHud(sw.isOn);
+}
+
+- (void)onWalletRefreshHud {
+    WalletSetHud(WalletHudVisible());
+    [self refreshWalletRows];
+}
+
 @end
 
 #pragma mark - 面板窗口
 
 static BOOL gPanelOpening;
 static BOOL gPanelClosing;
+static UIWindow *gPanelWinCached;   // v18：面板窗口只建一次，之后复用
+static BOOL gPressLive;             // v18：长按判定状态（定义在文件末尾的本地模块段）
 
 static void HidePanel(void) {
     if (!gPanelWin || gPanelClosing) return;
@@ -3770,17 +4176,48 @@ static void HidePanel(void) {
         vc.view.transform = CGAffineTransformMakeTranslation(0, h);
     } completion:^(BOOL finished) {
         w.hidden = YES;
-        w.rootViewController = nil;
+        // 关键：不销毁 rootViewController、不销毁窗口。
+        // 反复 alloc/释放 UIWindow 在 iOS 13+ 场景下很容易把主线程卡住，
+        // 这也是「点关闭后卡死」的主要来源。窗口留着，下次直接用。
+        gPanelWinCached = w;
         gPanelWin = nil;
         gPanelClosing = NO;
-        @try { [KeyWin() makeKeyWindow]; } @catch (NSException *e) {}
-        TLog(ChCore, @"面板已关闭（下滑收尾）");
+        TLog(ChCore, @"面板已关闭（下滑收尾 · 窗口已缓存复用）");
     }];
 }
 
 static void ShowPanel(void) {
     if (gPanelWin || gPanelOpening) return;
     gPanelOpening = YES;
+
+    // 优先复用上次的窗口：不重建、不重设 rootViewController，开面板只走动画
+    @try {
+        if (gPanelWinCached && gPanelWinCached.rootViewController) {
+            UIWindow *w = gPanelWinCached;
+            UIViewController *vc = w.rootViewController;
+            gPanelWin = w;
+            gPanelClosing = NO;
+            gPressLive = NO;
+            CGFloat h = w.bounds.size.height > 0 ? w.bounds.size.height
+                                                 : [UIScreen mainScreen].bounds.size.height;
+            vc.view.transform = CGAffineTransformMakeTranslation(0, h);
+            w.hidden = NO;
+            [w makeKeyAndVisible];
+            [UIView animateWithDuration:0.36 delay:0 usingSpringWithDamping:0.92
+                  initialSpringVelocity:0.2 options:UIViewAnimationOptionCurveEaseOut
+                             animations:^{
+                vc.view.transform = CGAffineTransformIdentity;
+            } completion:nil];
+            TLog(ChCore, @"面板已复用窗口打开（不重建）");
+            gPanelOpening = NO;
+            return;
+        }
+    } @catch (NSException *e) {
+        TLog(ChCore, @"复用面板失败，改为重建：%@", e.reason);
+        gPanelWinCached = nil;
+        gPanelWin = nil;
+    }
+
     @try {
         UIWindow *key = KeyWin();
         UIWindow *w = nil;
@@ -3796,6 +4233,8 @@ static void ShowPanel(void) {
         TTSPanelVC *vc = [TTSPanelVC new];
         w.rootViewController = vc;
         gPanelWin = w;
+        gPanelWinCached = w;
+        gPressLive = NO;
         // 打开动画：整块面板从屏幕底部滑到顶部，0.36 秒，带一点回弹
         vc.view.transform = CGAffineTransformMakeTranslation(0, w.bounds.size.height);
         w.hidden = NO;
@@ -3837,20 +4276,10 @@ static void ShowPanel(void) {
     if (!w) return;
     if (gPanelWin && w == gPanelWin) return;
 
-    for (UIGestureRecognizer *g in w.gestureRecognizers) {
-        if ([g isKindOfClass:[UILongPressGestureRecognizer class]] &&
-            ((UILongPressGestureRecognizer *)g).numberOfTouchesRequired == 1) return;
-    }
-
-    UILongPressGestureRecognizer *lp =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(onLongPress:)];
-    lp.minimumPressDuration = 0.8;
-    lp.numberOfTouchesRequired = 1;
-    lp.cancelsTouchesInView = NO;
-    lp.delaysTouchesBegan = NO;
-    lp.delegate = self;
-    [w addGestureRecognizer:lp];
-    TLog(ChCore, @"面板手势已挂在窗口 %@", NSStringFromClass([w class]));
+    // v18：长按改由 -[UIWindow sendEvent:] 统一判定（见 InstallWindowLongPress）。
+    // 不再往窗口上挂 UILongPressGestureRecognizer ——
+    // 挂上去会和房间里自己的手势抢触摸，而且换窗口后旧识别器还留着，
+    // 一次长按触发多次 ShowPanel，表现就是「一闪就没 + 卡死」。
     ApplyTheme();
 }
 
@@ -3870,9 +4299,1164 @@ static void ShowPanel(void) {
 
 @end
 
+#pragma mark - v18 本地钱包 / 本地礼物 / 本地进房 / 本地麦位
+//
+// 这一整段的所有数字都只活在本机：
+//   伪T豆、红钻、本地送礼、本地礼物特效、本地贵族升级、本地神秘人开通、
+//   本地进房（观众来自你浏览过的真实主页缓存）、本地麦位与开麦闭麦状态。
+//
+// 设计红线（写死在代码里）：
+//   * 不发任何网络请求，不调用任何 TT 的下单 / 送礼 / 上麦 / 管理接口；
+//   * 所有状态只在本机内存 + NSUserDefaults，别人看不到，服务端不知道；
+//   * 因此它不会给你真实权益，也不会影响任何人，纯展示。
+
+#define V18_COIN_KEY   @"ttvc_wallet_coin"
+#define V18_DIAM_KEY   @"ttvc_wallet_diamond"
+#define V18_GUEST_KEY  @"ttvc_guest_cache"
+#define V18_WALLET_VER @"ttvc_wallet_ver"
+
+// ---------------------------------------------------------------- 数字格式
+
+static NSString *FmtNum(NSInteger v) {
+    static NSNumberFormatter *fmt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fmt = [[NSNumberFormatter alloc] init];
+        fmt.numberStyle = NSNumberFormatterDecimalStyle;
+    });
+    NSString *s = [fmt stringFromNumber:@(v)];
+    return s.length ? s : [NSString stringWithFormat:@"%ld", (long)v];
+}
+
+static NSString *FmtShort(NSInteger v) {
+    if (v >= 100000000) return [NSString stringWithFormat:@"%.1f亿", v / 100000000.0];
+    if (v >= 10000)     return [NSString stringWithFormat:@"%.1f万", v / 10000.0];
+    return FmtNum(v);
+}
+
+// ---------------------------------------------------------------- 钱包
+
+static NSInteger gCoins   = -1;   // 伪T豆
+static NSInteger gDiamond = -1;   // 红钻
+
+static void WalletLoad(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    id c = [u objectForKey:V18_COIN_KEY];
+    id d = [u objectForKey:V18_DIAM_KEY];
+    if ([c respondsToSelector:@selector(integerValue)]) gCoins = [c integerValue];
+    else { gCoins = 999999; [u setObject:@(gCoins) forKey:V18_COIN_KEY]; }
+    if ([d respondsToSelector:@selector(integerValue)]) gDiamond = [d integerValue];
+    else { gDiamond = 88888; [u setObject:@(gDiamond) forKey:V18_DIAM_KEY]; }
+    if (gCoins < 0) gCoins = 0;
+    if (gDiamond < 0) gDiamond = 0;
+    if ([u integerForKey:V18_WALLET_VER] < 1) {
+        // v18 一次性迁移：把「自绘徽章 / 自绘贵族卡」两个浮层关掉。
+        // 它们是兜底，之前开着会盖住 TT 原生的会员/贵族图标，看起来就像「插件自己画的」。
+        [u setBool:NO forKey:@"ttvc_look_chip"];
+        [u setBool:NO forKey:@"ttvc_look_card"];
+        [u setInteger:1 forKey:V18_WALLET_VER];
+    }
+    [u synchronize];
+    LookLoad();
+}
+
+static void WalletSave(void) {
+    if (gCoins < 0) gCoins = 0;
+    if (gDiamond < 0) gDiamond = 0;
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setObject:@(gCoins) forKey:V18_COIN_KEY];
+    [u setObject:@(gDiamond) forKey:V18_DIAM_KEY];
+    [u synchronize];
+}
+
+static BOOL WalletSpendCoins(NSInteger n) {
+    if (n <= 0) return NO;
+    if (gCoins < n) return NO;
+    gCoins -= n;
+    WalletSave();
+    return YES;
+}
+
+// ---------------------------------------------------------------- 贵族：用伪T豆买
+
+// 门槛价（伪T豆），按 TT 的爵位顺序：少爵→男爵→子爵→伯爵→侯爵→公爵→亲王→国王
+static const NSInteger kRankPrice[9] = {
+    0, 5000, 20000, 60000, 150000, 400000, 1000000, 3000000, 8000000
+};
+
+static BOOL RankBuy(NSInteger lv) {
+    if (lv <= 0 || lv >= kLookNobleTitleCount) return NO;
+    if (gLookNoble >= lv) return NO;
+    NSInteger price = kRankPrice[lv];
+    if (!WalletSpendCoins(price)) return NO;
+    gLookNoble      = lv;
+    gLookNobleValue = price + price / 5;      // 贵族值略高于门槛，界面不像刚够线
+    gLookNobleDays  = 30;
+    LookSetInt(@"ttvc_look_noble", gLookNoble);
+    LookSetInt(@"ttvc_look_noble_value", gLookNobleValue);
+    LookSetInt(@"ttvc_look_noble_days", gLookNobleDays);
+    LookSetStr(@"ttvc_look_noble_bottom", @"已成为贵族");
+    LookLoad();
+    ApplyLookVisible();
+    TLog(ChLook, @"伪T豆购买贵族：%@ · 花费 %@ · 余额 %@",
+         LookNobleTitle(lv), FmtNum(price), FmtNum(gCoins));
+    return YES;
+}
+
+static BOOL MysteryBuy(NSInteger days, NSInteger cost) {
+    if (!WalletSpendCoins(cost)) return NO;
+    gLookMystery = YES;
+    if (gLookMysteryLevel < 1) gLookMysteryLevel = 3;
+    gLookNobleDays = days;
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setBool:YES forKey:@"ttvc_look_mystery"];
+    [u setInteger:gLookMysteryLevel forKey:@"ttvc_look_mystery_level"];
+    [u setInteger:days forKey:@"ttvc_look_noble_days"];
+    [u synchronize];
+    LookLoad();
+    ApplyLookVisible();
+    TLog(ChLook, @"伪T豆开通神秘人：%ld 天 · 花费 %@ · 余额 %@",
+         (long)days, FmtNum(cost), FmtNum(gCoins));
+    return YES;
+}
+
+// ---------------------------------------------------------------- 礼物表
+// 图标全部取 TT 包内真名，取不到时退回渐变圆盘，不会白屏。
+
+typedef struct {
+    const char *name;
+    NSInteger   price;      // 伪T豆单价
+    const char *icon;
+    const char *desc;
+} TTWishGift;
+
+static const TTWishGift kGifts[] = {
+    {"小心心",      1, "ic_gift_red_diamond_small", "最轻的问候"},
+    {"棒棒糖",     10, "ic_room_gift_tdou",         "甜甜的"},
+    {"麦克风",     66, "ic_live_gift",              "想听你唱歌"},
+    {"魔法棒",    188, "ic_gift_more",              "变个魔术"},
+    {"跑车",      520, "img_gift_354",              "轰一脚油门"},
+    {"城堡",     1314, "img_gift_bg",               "给你一座城"},
+    {"星河",     5200, "bg_star_gift",              "整片星空"},
+    {"火箭",    13140, "img_gift_yingyuan",         "直接上天"},
+};
+static const int kGiftCount = (int)(sizeof(kGifts) / sizeof(kGifts[0]));
+
+static UIImage *GiftIcon(int idx) {
+    if (idx < 0 || idx >= kGiftCount) return nil;
+    NSString *n = [NSString stringWithUTF8String:kGifts[idx].icon];
+    UIImage *img = nil;
+    @try { if (n.length) img = [UIImage imageNamed:n]; } @catch (NSException *e) {}
+    return img;
+}
+
+// ---------------------------------------------------------------- 礼物特效（纯本地渲染）
+
+@interface TTGiftFx : UIView
++ (instancetype)shared;
+- (void)playGiftIndex:(int)idx count:(NSInteger)count sender:(NSString *)sender;
+- (void)playEnter:(NSString *)nick;
+- (void)playBanner:(NSString *)text icon:(UIImage *)icon tint:(UIColor *)tint;
+@end
+
+@implementation TTGiftFx
+
++ (instancetype)shared {
+    static TTGiftFx *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [[TTGiftFx alloc] initWithFrame:CGRectZero]; });
+    return s;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    // 关键：整层不接收触摸，房间里的点击、滑动、长按照常穿透
+    self.userInteractionEnabled = NO;
+    self.multipleTouchEnabled = NO;
+    return self;
+}
+
+- (void)attachIfNeeded {
+    UIWindow *kw = KeyWin();
+    if (!kw) return;
+    if (self.superview != kw) {
+        [self removeFromSuperview];
+        [kw addSubview:self];
+    }
+    self.frame = kw.bounds;
+    [kw bringSubviewToFront:self];
+}
+
+// 飘屏条：从右往左滚，1.8 秒走完
+- (void)playBanner:(NSString *)text icon:(UIImage *)icon tint:(UIColor *)tint {
+    [self attachIfNeeded];
+    CGFloat W = self.bounds.size.width;
+    CGFloat H = self.bounds.size.height;
+    if (W < 50 || H < 50) return;
+
+    CGFloat barW = 268, barH = 46;
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(W, H * 0.16, barW, barH)];
+    bar.backgroundColor = [UIColor colorWithWhite:0.04 alpha:0.72];
+    bar.layer.cornerRadius = barH / 2.0;
+    bar.layer.cornerCurve = kCACornerCurveContinuous;
+    bar.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+    bar.layer.borderColor = [(tint ?: [UIColor whiteColor]) colorWithAlphaComponent:0.55].CGColor;
+    bar.clipsToBounds = YES;
+
+    CGFloat x = 8;
+    if (icon) {
+        UIImageView *iv = [[UIImageView alloc] initWithFrame:CGRectMake(x, 5, barH - 10, barH - 10)];
+        iv.image = icon;
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        [bar addSubview:iv];
+        x += (barH - 10) + 8;
+    } else if (tint) {
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(x + 6, barH / 2.0 - 5, 10, 10)];
+        dot.backgroundColor = tint;
+        dot.layer.cornerRadius = 5;
+        [bar addSubview:dot];
+        x += 24;
+    }
+
+    UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(x, 0, barW - x - 12, barH)];
+    lab.text = text ?: @"";
+    lab.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    lab.textColor = [UIColor whiteColor];
+    lab.adjustsFontSizeToFitWidth = YES;
+    lab.minimumScaleFactor = 0.7;
+    [bar addSubview:lab];
+
+    [self addSubview:bar];
+
+    [UIView animateWithDuration:1.8 delay:0 options:UIViewAnimationOptionCurveLinear
+                     animations:^{
+        bar.frame = CGRectMake(-barW - 12, bar.frame.origin.y, barW, barH);
+    } completion:^(BOOL finished) {
+        [bar removeFromSuperview];
+    }];
+}
+
+// 礼物大图：底部弹入 → 上浮 → 缩小淡出
+- (void)playGiftIndex:(int)idx count:(NSInteger)count sender:(NSString *)sender {
+    [self attachIfNeeded];
+    CGFloat W = self.bounds.size.width;
+    CGFloat H = self.bounds.size.height;
+    if (W < 50 || H < 50) return;
+    if (idx < 0 || idx >= kGiftCount) return;
+
+    NSString *gname = [NSString stringWithUTF8String:kGifts[idx].name];
+    UIImage *icon = GiftIcon(idx);
+    UIColor *tint = [UIColor colorWithRed:1.0 green:0.78 blue:0.24 alpha:1.0];
+
+    NSString *line = (count > 1)
+        ? [NSString stringWithFormat:@"%@ 送 %@ ×%ld", (sender ?: @"我"), gname, (long)count]
+        : [NSString stringWithFormat:@"%@ 送 %@", (sender ?: @"我"), gname];
+    [self playBanner:line icon:icon tint:tint];
+
+    CGFloat side = MIN(W * 0.42, 180);
+    UIImageView *big = [[UIImageView alloc] initWithFrame:
+        CGRectMake((W - side) / 2.0, H + side * 0.5, side, side)];
+    big.contentMode = UIViewContentModeScaleAspectFit;
+    if (icon) {
+        big.image = icon;
+    } else {
+        big.backgroundColor = tint;
+        big.layer.cornerRadius = side / 2.0;
+        big.clipsToBounds = YES;
+    }
+    big.alpha = 0.0;
+    [self addSubview:big];
+
+    UIView *halo = [[UIView alloc] initWithFrame:CGRectInset(big.frame, -side * 0.18, -side * 0.18)];
+    halo.backgroundColor = [tint colorWithAlphaComponent:0.22];
+    halo.layer.cornerRadius = halo.bounds.size.width / 2.0;
+    halo.alpha = 0.0;
+    [self insertSubview:halo belowSubview:big];
+
+    CGFloat targetY = H * 0.40;
+
+    [UIView animateWithDuration:0.42 delay:0
+         usingSpringWithDamping:0.72 initialSpringVelocity:0.5
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        big.frame = CGRectMake((W - side) / 2.0, targetY, side, side);
+        big.alpha = 1.0;
+        halo.frame = CGRectInset(big.frame, -side * 0.18, -side * 0.18);
+        halo.layer.cornerRadius = halo.bounds.size.width / 2.0;
+        halo.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:1.15 delay:0.55
+             usingSpringWithDamping:1.0 initialSpringVelocity:0.0
+                            options:UIViewAnimationOptionCurveEaseInOut
+                         animations:^{
+            big.frame = CGRectMake((W - side * 1.12) / 2.0,
+                                   targetY - side * 0.22, side * 1.12, side * 1.12);
+            big.alpha = 0.0;
+            halo.alpha = 0.0;
+        } completion:^(BOOL f2) {
+            [big removeFromSuperview];
+            [halo removeFromSuperview];
+        }];
+    }];
+
+    if (count > 1) {
+        UILabel *badge = [[UILabel alloc] initWithFrame:
+            CGRectMake(W / 2.0 + side * 0.22, targetY + side * 0.30, side * 0.7, 30)];
+        badge.text = [NSString stringWithFormat:@"×%ld", (long)count];
+        badge.font = [UIFont monospacedSystemFontOfSize:22 weight:UIFontWeightBold];
+        badge.textColor = tint;
+        badge.alpha = 0.0;
+        [self addSubview:badge];
+        [UIView animateWithDuration:0.3 animations:^{ badge.alpha = 1.0; }];
+        [UIView animateWithDuration:0.5 delay:2.0 options:0 animations:^{
+            badge.alpha = 0.0;
+        } completion:^(BOOL f3) { [badge removeFromSuperview]; }];
+    }
+}
+
+- (void)playEnter:(NSString *)nick {
+    UIColor *tint = [UIColor colorWithRed:0.29 green:0.62 blue:1.0 alpha:1.0];
+    NSString *line = [NSString stringWithFormat:@"%@ 进入房间", (nick ?: @"游客")];
+    [self playBanner:line icon:nil tint:tint];
+}
+
+@end
+
+// ---------------------------------------------------------------- 房间 HUD 声明（实现靠后，先进房引擎要用）
+
+@interface TTRoomHud : UIView
++ (instancetype)shared;
+- (void)setVisible:(BOOL)v;
+- (BOOL)visible;
+- (void)reload;
+@end
+
+// ---------------------------------------------------------------- 观众缓存（来自真实主页）
+
+static NSMutableDictionary<NSNumber *, NSDictionary *> *gGuestMap;
+static NSMutableArray<NSDictionary *> *gArrived;      // 本轮已进房（最新在前）
+
+static void GuestCacheLoad(void) {
+    if (gGuestMap) return;
+    gGuestMap = [NSMutableDictionary dictionary];
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    id raw = [u objectForKey:V18_GUEST_KEY];
+    if ([raw isKindOfClass:[NSArray class]]) {
+        for (id d in (NSArray *)raw) {
+            if (![d isKindOfClass:[NSDictionary class]]) continue;
+            NSNumber *uid = [(NSDictionary *)d objectForKey:@"u"];
+            if (![uid isKindOfClass:[NSNumber class]]) continue;
+            if (uid.integerValue <= 0) continue;
+            gGuestMap[uid] = d;
+        }
+    }
+}
+
+static void GuestCacheSave(void) {
+    if (!gGuestMap) return;
+    NSMutableArray *arr = [NSMutableArray array];
+    for (NSDictionary *d in gGuestMap.allValues) [arr addObject:d];
+    while ((NSInteger)arr.count > 400) [arr removeObjectAtIndex:0];
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setObject:arr forKey:V18_GUEST_KEY];
+    [u synchronize];
+}
+
+static uint64_t tt_myUid(void) {
+    uint64_t me = 0;
+    @try {
+        Class um = objc_getClass("TTUserManager");
+        if (um) {
+            me = ((uint64_t (*)(id, SEL))objc_msgSend)((id)um, sel_registerName("myUid"));
+        }
+    } @catch (NSException *e) {}
+    return me;
+}
+
+static void GuestCacheAdd(uint64_t uid, NSString *nick, NSString *sig) {
+    if (uid == 0 || nick.length == 0) return;
+    GuestCacheLoad();
+    // 「自己的主页不算」：跟当前登录 uid 比对，直接丢掉
+    uint64_t me = tt_myUid();
+    if (me && uid == me) return;
+
+    NSDictionary *old = gGuestMap[@(uid)];
+    if (old && [old[@"n"] isEqualToString:nick]) return;   // 没变化不写盘
+
+    NSString *s = sig.length > 40 ? [sig substringToIndex:40] : (sig ?: @"");
+    gGuestMap[@(uid)] = @{ @"u": @(uid), @"n": nick, @"s": s };
+
+    static NSUInteger dirty;
+    dirty++;
+    if (dirty % 6 == 0) GuestCacheSave();
+}
+
+// hook TTUGCUserInfo 的 setNickName:（看别人主页时，TT 会新建这个对象并填字段）
+static void (*gOrigUGCSetNick)(id, SEL, NSString *);
+
+static void InstallGuestCacheHook(void) {
+    Class c = objc_getClass("TTUGCUserInfo");
+    if (!c) { gHookMiss++; return; }
+    SEL sel = sel_registerName("setNickName:");
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) { gHookMiss++; return; }
+    gOrigUGCSetNick = (void (*)(id, SEL, NSString *))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^(id obj, NSString *nick) {
+        if (gOrigUGCSetNick) gOrigUGCSetNick(obj, sel, nick);
+        @try {
+            if (!nick.length) return;
+            SEL uidSel = sel_registerName("uid");
+            SEL sigSel = sel_registerName("signature");
+            if (![obj respondsToSelector:uidSel]) return;
+            uint64_t uid = ((uint64_t (*)(id, SEL))objc_msgSend)(obj, uidSel);
+            NSString *sig = nil;
+            if ([obj respondsToSelector:sigSel]) {
+                sig = ((id (*)(id, SEL))objc_msgSend)(obj, sigSel);
+                if (![sig isKindOfClass:[NSString class]]) sig = nil;
+            }
+            GuestCacheAdd(uid, nick, sig);
+        } @catch (NSException *e) {}
+    }));
+    gHookOK++;
+    TLog(ChStat, @"观众缓存 hook 已装：TTUGCUserInfo.setNickName:");
+}
+
+// ---------------------------------------------------------------- 本地进房引擎
+
+static BOOL      gGuestRunning;
+static NSInteger gGuestLeft;
+
+static NSArray<NSDictionary *> *GuestPick(NSInteger n) {
+    GuestCacheLoad();
+    NSArray *all = gGuestMap.allValues;
+    if (!all.count || n <= 0) return @[];
+    NSMutableArray *pool = [all mutableCopy];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSInteger i = 0; i < n; i++) {
+        if (!pool.count) pool = [all mutableCopy];
+        if (!pool.count) break;
+        NSUInteger k = arc4random_uniform((uint32_t)pool.count);
+        [out addObject:pool[k]];
+        [pool removeObjectAtIndex:k];
+    }
+    return out;
+}
+
+static void GuestTick(void);
+
+static void GuestArriveOne(void) {
+    NSArray *pick = GuestPick(1);
+    if (!pick.count) { gGuestRunning = NO; gGuestLeft = 0; return; }
+    NSDictionary *d = pick.firstObject;
+    NSString *nick = d[@"n"];
+    if (!nick.length) nick = @"游客";
+
+    if (!gArrived) gArrived = [NSMutableArray array];
+    [gArrived insertObject:d atIndex:0];
+    while ((NSInteger)gArrived.count > 60) [gArrived removeLastObject];
+
+    TLog(ChStat, @"本地进房：%@（已来 %lu 位）", nick, (unsigned long)gArrived.count);
+
+    @try { [[TTGiftFx shared] playEnter:nick]; } @catch (NSException *e) {}
+    @try { [[TTRoomHud shared] reload]; } @catch (NSException *e) {}
+
+    gGuestLeft--;
+}
+
+static void GuestTick(void) {
+    if (!gGuestRunning || gGuestLeft <= 0) { gGuestRunning = NO; return; }
+    @autoreleasepool {
+        GuestArriveOne();
+    }
+    if (!gGuestRunning || gGuestLeft <= 0) return;
+    double gap = 1.1 + (double)arc4random_uniform(1500) / 1000.0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gap * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ GuestTick(); });
+}
+
+static BOOL GuestStart(NSInteger n) {
+    if (n <= 0) return NO;
+    GuestCacheLoad();
+    if (gGuestMap.count == 0) return NO;
+    gGuestRunning = YES;
+    gGuestLeft = n;
+    TLog(ChStat, @"本地进房开始：目标 %ld 人 · 缓存 %lu 位",
+         (long)n, (unsigned long)gGuestMap.count);
+    GuestTick();
+    return YES;
+}
+
+static void GuestStop(void) {
+    if (!gGuestRunning) return;
+    gGuestRunning = NO;
+    gGuestLeft = 0;
+    TLog(ChStat, @"本地进房已停止");
+}
+
+// ---------------------------------------------------------------- 本地麦位状态
+
+static NSMutableDictionary<NSNumber *, NSMutableDictionary *> *gSeat;
+
+static NSMutableDictionary *SeatOf(uint64_t uid) {
+    if (!gSeat) gSeat = [NSMutableDictionary dictionary];
+    NSNumber *k = @(uid);
+    NSMutableDictionary *d = gSeat[k];
+    if (!d) {
+        d = [@{ @"mic": @NO, @"adm": @NO, @"mute": @NO } mutableCopy];
+        gSeat[k] = d;
+    }
+    return d;
+}
+
+static NSInteger SeatMicCount(void) {
+    NSInteger n = 0;
+    for (NSMutableDictionary *d in gSeat.allValues) if ([d[@"mic"] boolValue]) n++;
+    return n;
+}
+
+// ---------------------------------------------------------------- 房间 HUD 实现
+
+@implementation TTRoomHud {
+    UIButton *_pill;
+    UIView   *_card;
+    UIScrollView *_scroll;
+    UILabel  *_bal;
+    BOOL      _open;
+    BOOL      _wantVisible;
+}
+
++ (instancetype)shared {
+    static TTRoomHud *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [[TTRoomHud alloc] initWithFrame:CGRectZero]; });
+    return s;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = YES;
+
+    _pill = [UIButton buttonWithType:UIButtonTypeSystem];
+    _pill.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.88];
+    _pill.layer.cornerRadius = 19;
+    _pill.layer.cornerCurve = kCACornerCurveContinuous;
+    _pill.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+    _pill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.22].CGColor;
+    _pill.titleLabel.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    [_pill setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _pill.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 14);
+    [_pill addTarget:self action:@selector(onPillTap) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_pill];
+
+    _card = [[UIView alloc] initWithFrame:CGRectZero];
+    _card.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.96];
+    _card.layer.cornerRadius = 18;
+    _card.layer.cornerCurve = kCACornerCurveContinuous;
+    _card.layer.borderWidth = 1.0 / [UIScreen mainScreen].scale;
+    _card.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.16].CGColor;
+    _card.clipsToBounds = YES;
+    _card.hidden = YES;
+    [self addSubview:_card];
+
+    _scroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    _scroll.alwaysBounceVertical = YES;
+    _scroll.showsVerticalScrollIndicator = YES;
+    [_card addSubview:_scroll];
+
+    _card.transform = CGAffineTransformMakeScale(0.94, 0.94);
+    _card.alpha = 0.0;
+    return self;
+}
+
+- (BOOL)visible { return _wantVisible; }
+
+- (void)setVisible:(BOOL)v {
+    _wantVisible = v;
+    if (!v) {
+        _open = NO;
+        _card.hidden = YES;
+        self.hidden = YES;
+        [self removeFromSuperview];
+        return;
+    }
+    self.hidden = NO;
+    [self attachIfNeeded];
+    [self reload];
+}
+
+- (void)attachIfNeeded {
+    UIWindow *kw = KeyWin();
+    if (!kw) return;
+    if (self.superview != kw) {
+        [self removeFromSuperview];
+        [kw addSubview:self];
+    }
+    [kw bringSubviewToFront:self];
+    self.frame = kw.bounds;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat W = self.bounds.size.width;
+    CGFloat H = self.bounds.size.height;
+    if (W < 50 || H < 50) return;
+
+    CGFloat pillW = 158, pillH = 38;
+    _pill.frame = CGRectMake(W - pillW - 12, H - pillH - 96, pillW, pillH);
+
+    CGFloat cardW = W - 24;
+    CGFloat cardH = MIN(430.0, H * 0.56);
+    _card.frame = CGRectMake(12, (H - cardH) / 2.0, cardW, cardH);
+    _scroll.frame = CGRectMake(0, 0, cardW, cardH);
+}
+
+- (void)onPillTap {
+    _open = !_open;
+    if (_open) {
+        _card.hidden = NO;
+        [self reload];
+        [UIView animateWithDuration:0.24 delay:0
+             usingSpringWithDamping:0.86 initialSpringVelocity:0.3
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            self->_card.transform = CGAffineTransformIdentity;
+            self->_card.alpha = 1.0;
+        } completion:nil];
+    } else {
+        [UIView animateWithDuration:0.18 animations:^{
+            self->_card.transform = CGAffineTransformMakeScale(0.94, 0.94);
+            self->_card.alpha = 0.0;
+        } completion:^(BOOL f) {
+            self->_card.hidden = YES;
+        }];
+    }
+}
+
+- (UILabel *)mkLabel:(NSString *)t size:(CGFloat)s weight:(UIFontWeight)w color:(UIColor *)c {
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectZero];
+    l.text = t;
+    l.font = [UIFont systemFontOfSize:s weight:w];
+    l.textColor = c ?: [UIColor whiteColor];
+    return l;
+}
+
+- (UIButton *)mkMini:(NSString *)sym tag:(NSInteger)tag uid:(uint64_t)uid act:(SEL)act on:(BOOL)on {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImage *img = nil;
+    @try { img = [UIImage systemImageNamed:sym]; } @catch (NSException *e) {}
+    if (img) [b setImage:img forState:UIControlStateNormal];
+    else [b setTitle:(on ? @"●" : @"○") forState:UIControlStateNormal];
+    b.tintColor = on ? [UIColor colorWithRed:1.0 green:0.78 blue:0.24 alpha:1.0]
+                     : [UIColor colorWithWhite:0.62 alpha:1.0];
+    b.tag = (NSInteger)uid * 10 + tag;
+    [b addTarget:self action:act forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)reload {
+    if (!_wantVisible) return;
+    [self attachIfNeeded];
+
+    CGFloat W = self.bounds.size.width > 50 ? self.bounds.size.width
+                                            : [UIScreen mainScreen].bounds.size.width;
+    CGFloat cardW = W - 24;
+    CGFloat pad = 14;
+    CGFloat y = pad;
+
+    for (UIView *v in [_scroll.subviews copy]) [v removeFromSuperview];
+
+    UILabel *t1 = [self mkLabel:@"本地房间 · 仅本机显示" size:14 weight:UIFontWeightSemibold
+                          color:[UIColor whiteColor]];
+    t1.frame = CGRectMake(pad, y, cardW - pad * 2 - 60, 20);
+    [_scroll addSubview:t1];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(cardW - pad - 52, y - 4, 52, 26);
+    [close setTitle:@"收起" forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:12];
+    [close setTitleColor:[UIColor colorWithWhite:0.78 alpha:1] forState:UIControlStateNormal];
+    [close addTarget:self action:@selector(onPillTap) forControlEvents:UIControlEventTouchUpInside];
+    [_scroll addSubview:close];
+    y += 24;
+
+    _bal = [self mkLabel:@"" size:12 weight:UIFontWeightMedium
+                   color:[UIColor colorWithWhite:0.86 alpha:1]];
+    _bal.frame = CGRectMake(pad, y, cardW - pad * 2, 18);
+    _bal.text = [NSString stringWithFormat:@"伪T豆 %@   ·   红钻 %@   ·   在线 %lu",
+                 FmtShort(gCoins), FmtShort(gDiamond), (unsigned long)gArrived.count];
+    [_scroll addSubview:_bal];
+    y += 24;
+
+    UIView *hr = [[UIView alloc] initWithFrame:CGRectMake(pad, y, cardW - pad * 2,
+                                                         1.0 / [UIScreen mainScreen].scale)];
+    hr.backgroundColor = [UIColor colorWithWhite:1 alpha:0.14];
+    [_scroll addSubview:hr];
+    y += 10;
+
+    if (!gArrived.count) {
+        UILabel *hint = [self mkLabel:@"还没有本地观众。点下面「放人进来」，或去钱包页设定人数。"
+                                  size:12 weight:UIFontWeightRegular
+                                 color:[UIColor colorWithWhite:0.6 alpha:1]];
+        hint.numberOfLines = 0;
+        hint.frame = CGRectMake(pad, y, cardW - pad * 2, 38);
+        [_scroll addSubview:hint];
+        y += 42;
+    }
+
+    NSInteger rowIdx = 0;
+    for (NSDictionary *d in [gArrived copy]) {
+        uint64_t uid = (uint64_t)[d[@"u"] integerValue];
+        NSString *nick = d[@"n"] ?: @"游客";
+        NSMutableDictionary *st = SeatOf(uid);
+        BOOL mic  = [st[@"mic"] boolValue];
+        BOOL adm  = [st[@"adm"] boolValue];
+        BOOL mute = [st[@"mute"] boolValue];
+
+        UIView *row = [[UIView alloc] initWithFrame:CGRectMake(pad, y, cardW - pad * 2, 50)];
+        row.backgroundColor = [UIColor colorWithWhite:1 alpha:0.055];
+        row.layer.cornerRadius = 12;
+        row.layer.cornerCurve = kCACornerCurveContinuous;
+        [_scroll addSubview:row];
+
+        NSString *first = nick.length ? [nick substringToIndex:1] : @"?";
+        UILabel *av = [self mkLabel:first size:15 weight:UIFontWeightSemibold
+                              color:[UIColor whiteColor]];
+        av.textAlignment = NSTextAlignmentCenter;
+        av.frame = CGRectMake(9, 8, 34, 34);
+        av.backgroundColor = [UIColor colorWithRed:0.18 green:0.36 blue:0.62 alpha:1.0];
+        av.layer.cornerRadius = 17;
+        av.clipsToBounds = YES;
+        [row addSubview:av];
+
+        UILabel *nm = [self mkLabel:nick size:13 weight:UIFontWeightMedium
+                              color:[UIColor whiteColor]];
+        nm.frame = CGRectMake(52, 8, 120, 17);
+        nm.lineBreakMode = NSLineBreakByTruncatingTail;
+        [row addSubview:nm];
+
+        NSMutableString *tags = [NSMutableString string];
+        if (mic)  [tags appendString:@"麦上"];
+        if (adm)  [tags appendString:tags.length ? @" · 管理员" : @"管理员"];
+        if (mute) [tags appendString:tags.length ? @" · 已闭麦" : @"已闭麦"];
+        if (!tags.length) [tags appendString:@"观众"];
+        UILabel *tg = [self mkLabel:tags size:10.5 weight:UIFontWeightRegular
+                              color:[UIColor colorWithWhite:0.62 alpha:1]];
+        tg.frame = CGRectMake(52, 27, 130, 15);
+        [row addSubview:tg];
+
+        CGFloat bx = row.bounds.size.width - 26 * 4 - 8 * 3 - 8;
+        NSArray *syms = mic ? @[@"mic.slash.fill", @"crown.fill", @"speaker.slash.fill", @"speaker.wave.2.fill"]
+                            : @[@"mic.fill",       @"crown.fill", @"speaker.slash.fill", @"speaker.wave.2.fill"];
+        NSArray *acts = @[NSStringFromSelector(@selector(onMic:)),
+                          NSStringFromSelector(@selector(onAdm:)),
+                          NSStringFromSelector(@selector(onMute:)),
+                          NSStringFromSelector(@selector(onUnmute:))];
+        BOOL stArr[4] = { mic, adm, mute, !mute };
+        for (int i = 0; i < 4; i++) {
+            UIButton *b = [self mkMini:(NSString *)syms[i] tag:i uid:uid
+                                  act:NSSelectorFromString((NSString *)acts[i]) on:stArr[i]];
+            b.frame = CGRectMake(bx + i * 34, 12, 26, 26);
+            [row addSubview:b];
+        }
+
+        y += 56;
+        rowIdx++;
+        if (rowIdx >= 40) break;
+    }
+
+    y += 4;
+    CGFloat bw = (cardW - pad * 2 - 16) / 3.0;
+    NSArray *titles = @[@"放人进来", @"本地送礼", @"清空观众"];
+    NSArray *acts = @[NSStringFromSelector(@selector(onAddGuests:)),
+                      NSStringFromSelector(@selector(onSendGift:)),
+                      NSStringFromSelector(@selector(onClearGuests:))];
+    for (int i = 0; i < 3; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.frame = CGRectMake(pad + i * (bw + 8), y, bw, 34);
+        [b setTitle:(NSString *)titles[i] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        [b setTitleColor:[UIColor colorWithRed:0.42 green:0.72 blue:1.0 alpha:1]
+                forState:UIControlStateNormal];
+        b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.09];
+        b.layer.cornerRadius = 10;
+        b.layer.cornerCurve = kCACornerCurveContinuous;
+        [b addTarget:self action:NSSelectorFromString((NSString *)acts[i])
+    forControlEvents:UIControlEventTouchUpInside];
+        [_scroll addSubview:b];
+    }
+    y += 44;
+
+    _scroll.contentSize = CGSizeMake(cardW, MAX(y, _scroll.bounds.size.height));
+
+    [_pill setTitle:[NSString stringWithFormat:@"T豆 %@ · 在线 %lu",
+                     FmtShort(gCoins), (unsigned long)gArrived.count]
+           forState:UIControlStateNormal];
+}
+
+// ---- 麦位操作（全部只改本地状态，不发任何请求）
+
+- (void)onMic:(UIButton *)b {
+    uint64_t uid = (uint64_t)(b.tag / 10);
+    NSMutableDictionary *st = SeatOf(uid);
+    BOOL on = ![st[@"mic"] boolValue];
+    if (on && SeatMicCount() >= 8) {
+        TLog(ChStat, @"本地麦位已满（8 个），先让一个人下麦");
+        return;
+    }
+    st[@"mic"] = @(on);
+    if (!on) st[@"mute"] = @NO;
+    TLog(ChStat, @"本地%@麦位（uid %llu）", on ? @"上" : @"下", uid);
+    [self reload];
+}
+
+- (void)onAdm:(UIButton *)b {
+    uint64_t uid = (uint64_t)(b.tag / 10);
+    NSMutableDictionary *st = SeatOf(uid);
+    BOOL on = ![st[@"adm"] boolValue];
+    st[@"adm"] = @(on);
+    TLog(ChStat, @"本地%@管理员（uid %llu）", on ? @"设为" : @"取消", uid);
+    [self reload];
+}
+
+- (void)onMute:(UIButton *)b {
+    uint64_t uid = (uint64_t)(b.tag / 10);
+    SeatOf(uid)[@"mute"] = @YES;
+    TLog(ChStat, @"本地闭麦（uid %llu）", uid);
+    [self reload];
+}
+
+- (void)onUnmute:(UIButton *)b {
+    uint64_t uid = (uint64_t)(b.tag / 10);
+    SeatOf(uid)[@"mute"] = @NO;
+    TLog(ChStat, @"本地开麦（uid %llu）", uid);
+    [self reload];
+}
+
+- (void)onClearGuests {
+    [gArrived removeAllObjects];
+    [gSeat removeAllObjects];
+    GuestStop();
+    [self reload];
+    TLog(ChStat, @"本地观众已清空");
+}
+
+- (void)onAddGuests:(UIButton *)b {
+    if (!GuestStart(5)) {
+        TLog(ChStat, @"本地进房失败：缓存里还没有人。先去看几个别人的主页。");
+    }
+}
+
+- (void)onSendGift:(UIButton *)b {
+    if (kGiftCount <= 0) return;
+    NSInteger price = kGifts[0].price;
+    if (!WalletSpendCoins(price)) {
+        TLog(ChStat, @"伪T豆不足，送不了");
+        return;
+    }
+    NSString *who = gArrived.count ? gArrived[0][@"n"] : @"我";
+    @try { [[TTGiftFx shared] playGiftIndex:0 count:1 sender:who]; }
+    @catch (NSException *e) {}
+    [self reload];
+}
+
+@end
+
+// ---------------------------------------------------------------- 开屏：真·跳过
+
+static void InstallSplashKill(void) {
+    NSUInteger n = 0;
+
+    // 1) TT 自己的开屏工具：不建视图、不加载广告
+    for (NSString *cn in @[@"TTDSPSplashTool", @"TTIOPSplashTool"]) {
+        Class c = objc_getClass(cn.UTF8String);
+        if (!c) continue;
+        SEL s = sel_registerName("createSplashAdViewAndLoadAdData");
+        Method m = class_getInstanceMethod(c, s);
+        if (m) {
+            method_setImplementation(m, imp_implementationWithBlock(^(id obj) { (void)obj; }));
+            n++;
+        }
+    }
+
+    // 2) 穿山甲 CSJ：不加载 + 超时压到 0.2 秒（默认 5 秒就是在等这个）
+    Class csj = objc_getClass("CSJSplashAd");
+    if (csj) {
+        SEL ls = sel_registerName("loadAdData");
+        Method lm = class_getInstanceMethod(csj, ls);
+        if (lm) { method_setImplementation(lm, imp_implementationWithBlock(^(id obj) { (void)obj; })); n++; }
+
+        SEL ts = sel_registerName("setTolerateTimeout:");
+        Method tm = class_getInstanceMethod(csj, ts);
+        if (tm) { method_setImplementation(tm, imp_implementationWithBlock(^(id obj, double v) {
+            (void)obj; (void)v;
+        })); n++; }
+
+        SEL gs = sel_registerName("tolerateTimeout");
+        Method gm = class_getInstanceMethod(csj, gs);
+        if (gm) { method_setImplementation(gm, imp_implementationWithBlock(^double(id obj) {
+            (void)obj; return 0.2;
+        })); n++; }
+    }
+
+    // 3) 其他家的开屏：load 一律不执行
+    NSArray *others = @[@"BUSplashAd", @"XAdSplashAd", @"XAdCustomSplashAd",
+                        @"BaiduMobAdSplash", @"FTAdSplashViewController"];
+    for (NSString *cn in others) {
+        Class c = objc_getClass(cn.UTF8String);
+        if (!c) continue;
+        unsigned int mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        if (!ms) continue;
+        for (unsigned int i = 0; i < mc; i++) {
+            const char *sn = sel_getName(method_getName(ms[i]));
+            if (strncasecmp(sn, "load", 4) != 0) continue;
+            // 只替换返回 void 的：返回 BOOL / 对象的方法被换成空实现，
+            // 调用方会读到垃圾返回值，反而更容易崩。
+            const char *enc = method_getTypeEncoding(ms[i]);
+            if (!enc || enc[0] != 'v') continue;
+            method_setImplementation(ms[i], imp_implementationWithBlock(^(id obj) { (void)obj; }));
+            n++;
+        }
+        free(ms);
+    }
+
+    // 4) 倒计时模型归零
+    Class iop = objc_getClass("TTSplashScreenIOPModel");
+    if (iop) {
+        SEL s = sel_registerName("countDownTime");
+        Method m = class_getInstanceMethod(iop, s);
+        if (m) { method_setImplementation(m, imp_implementationWithBlock(^NSInteger(id obj) {
+            (void)obj; return 0;
+        })); n++; }
+    }
+
+    gHookOK += n;
+    TLog(ChSplash, @"开屏跳过：已接管 %lu 个加载入口（不再等 5 秒超时）", (unsigned long)n);
+}
+
+// ---------------------------------------------------------------- 窗口级长按
+//
+// 旧做法是把 UILongPressGestureRecognizer 挂到 key window 上。问题：
+//   1. App 换窗口（广场 / 房间 / 直播）后，旧的留在旧窗口，新窗口上没有；
+//   2. 多个窗口都挂过时，一次长按触发多次 ShowPanel；
+//   3. 房间里有自己的手势在抢，表现就是「一闪就没了，然后卡住」。
+// 现在改成拦 -[UIWindow sendEvent:]，自己数时间，完全不动 TT 的手势链。
+
+static void (*gOrigWinSendEvent)(id, SEL, UIEvent *);
+static uint64_t gPressGen;
+static CGPoint  gPressStart;
+static BOOL     gPressLive;
+
+static void TTVWindowSendEvent(id win, SEL cmd, UIEvent *ev) {
+    @try {
+        BOOL ours = (gPanelWin && win == (id)gPanelWin);
+        if (ev && !ours) {
+            UITouch *t = nil;
+            for (UITouch *x in ev.allTouches) { t = x; break; }
+            if (t) {
+                UITouchPhase ph = t.phase;
+                if (ph == UITouchPhaseBegan) {
+                    gPressStart = [t locationInView:nil];
+                    gPressLive = YES;
+                    uint64_t gen = ++gPressGen;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (gen == gPressGen && gPressLive && !gPanelWin && !gPanelOpening) {
+                            gPressLive = NO;
+                            ShowPanel();
+                        }
+                    });
+                } else if (ph == UITouchPhaseMoved) {
+                    CGPoint p = [t locationInView:nil];
+                    if (fabs(p.x - gPressStart.x) > 16 || fabs(p.y - gPressStart.y) > 16) {
+                        gPressLive = NO;
+                        gPressGen++;
+                    }
+                } else if (ph == UITouchPhaseEnded || ph == UITouchPhaseCancelled) {
+                    gPressLive = NO;
+                    gPressGen++;
+                }
+            }
+        }
+    } @catch (NSException *e) {}
+    if (gOrigWinSendEvent) gOrigWinSendEvent(win, cmd, ev);
+}
+
+static void InstallWindowLongPress(void) {
+    Class c = objc_getClass("UIWindow");
+    if (!c) { gHookMiss++; return; }
+    SEL s = sel_registerName("sendEvent:");
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) { gHookMiss++; return; }
+    gOrigWinSendEvent = (void (*)(id, SEL, UIEvent *))method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^(id win, UIEvent *ev) {
+        TTVWindowSendEvent(win, s, ev);
+    }));
+    gHookOK++;
+    TLog(ChCore, @"长按改走窗口事件层（不再挂手势识别器）");
+}
+
+// ---------------------------------------------------------------- 给面板用的封装
+// 面板代码在文件前部，只能看到这些函数的声明，不能碰上面的 static 变量。
+
+static NSInteger WalletCoins(void)   { return gCoins; }
+static NSInteger WalletDiamond(void) { return gDiamond; }
+
+static void WalletSetCoins(NSInteger v) {
+    gCoins = MAX((NSInteger)0, v);
+    WalletSave();
+}
+
+static void WalletSetDiamond(NSInteger v) {
+    gDiamond = MAX((NSInteger)0, v);
+    WalletSave();
+}
+
+static void WalletTopUp(void) {
+    gCoins   += 10000;
+    gDiamond += 1000;
+    WalletSave();
+    TLog(ChLook, @"本地充值：T豆 +10000 / 红钻 +1000（仅本机）");
+}
+
+static void WalletClearAll(void) {
+    gCoins = 0;
+    gDiamond = 0;
+    WalletSave();
+    TLog(ChLook, @"本地余额已清零");
+}
+
+static NSInteger WalletGuestCacheCount(void) {
+    GuestCacheLoad();
+    return (NSInteger)gGuestMap.count;
+}
+
+static NSString *WalletGuestStat(void) {
+    GuestCacheLoad();
+    return [NSString stringWithFormat:@"已缓存 %lu 位真实用户 · 本轮已进房 %lu 位%@",
+            (unsigned long)gGuestMap.count, (unsigned long)gArrived.count,
+            gGuestRunning ? @" · 进房中" : @""];
+}
+
+static BOOL WalletStartGuests(NSInteger n) { return GuestStart(n); }
+static void WalletStopGuests(void)         { GuestStop(); }
+
+static void WalletClearGuests(void) {
+    [gArrived removeAllObjects];
+    [gSeat removeAllObjects];
+    GuestStop();
+    @try { [[TTRoomHud shared] reload]; } @catch (NSException *e) {}
+}
+
+static BOOL WalletBuyRank(NSInteger lv) { return RankBuy(lv); }
+static BOOL WalletBuyMystery(NSInteger days, NSInteger cost) { return MysteryBuy(days, cost); }
+
+static NSString *WalletGiftName(void) {
+    int i = (int)gWalletGiftIdx;
+    if (i < 0 || i >= kGiftCount) i = 0;
+    return [NSString stringWithUTF8String:kGifts[i].name];
+}
+
+static NSInteger WalletGiftPrice(void) {
+    int i = (int)gWalletGiftIdx;
+    if (i < 0 || i >= kGiftCount) i = 0;
+    return kGifts[i].price;
+}
+
+static BOOL WalletSendGift(int idx, NSInteger count) {
+    if (idx < 0 || idx >= kGiftCount) return NO;
+    if (count < 1) count = 1;
+    NSInteger total = kGifts[idx].price * count;
+    if (!WalletSpendCoins(total)) return NO;
+    NSString *who = gArrived.count ? gArrived[0][@"n"] : @"我";
+    @try { [[TTGiftFx shared] playGiftIndex:idx count:count sender:who]; }
+    @catch (NSException *e) {}
+    @try { [[TTRoomHud shared] reload]; } @catch (NSException *e) {}
+    TLog(ChStat, @"本地送礼：%@ ×%ld · 花费 %@ · 余额 %@",
+         [NSString stringWithUTF8String:kGifts[idx].name], (long)count,
+         FmtNum(total), FmtNum(gCoins));
+    return YES;
+}
+
+static BOOL WalletHudVisible(void) { return [[TTRoomHud shared] visible]; }
+static void WalletSetHud(BOOL on) {
+    @try { [[TTRoomHud shared] setVisible:on]; } @catch (NSException *e) {}
+    TLog(ChStat, @"本地房间 HUD %@", on ? @"开" : @"关");
+}
+
+static void WalletRefreshHud(void) {
+    @try { [[TTRoomHud shared] reload]; } @catch (NSException *e) {}
+}
+
+static NSString *WalletRankLine(void) {
+    if (gLookNoble <= 0) return @"当前：暂未成为贵族";
+    return [NSString stringWithFormat:@"当前：%@ · 贵族值 %@ · 剩余 %ld 天",
+            LookNobleTitle(gLookNoble), FmtNum(gLookNobleValue), (long)gLookNobleDays];
+}
+
+static NSString *WalletMysteryLine(void) {
+    if (!gLookMystery) return @"当前：未开通神秘人";
+    return [NSString stringWithFormat:@"当前：神秘人 Lv%ld · 剩余 %ld 天",
+            (long)gLookMysteryLevel, (long)gLookNobleDays];
+}
+
+static void WalletResetNobleValue(void) {
+    gLookNobleValue = 0;
+    LookSetInt(@"ttvc_look_noble_value", 0);
+    LookLoad();
+    TLog(ChLook, @"贵族值已重设为 0");
+}
+
+static void WalletResetNobleDays(NSInteger d) {
+    gLookNobleDays = d;
+    LookSetInt(@"ttvc_look_noble_days", d);
+    LookLoad();
+    TLog(ChLook, @"贵族剩余天数已设为 %ld", (long)d);
+}
+
+static NSInteger WalletRankPrice(NSInteger lv) {
+    if (lv <= 0 || lv >= 9) return 0;
+    return kRankPrice[lv];
+}
+
+static int WalletGiftCount(void) { return kGiftCount; }
+
+static NSString *WalletGiftTitle(int idx) {
+    if (idx < 0 || idx >= kGiftCount) return @"";
+    NSString *nm = [NSString stringWithUTF8String:kGifts[idx].name];
+    NSString *ds = [NSString stringWithUTF8String:kGifts[idx].desc];
+    return [NSString stringWithFormat:@"%@   %@ T豆   %@", nm, FmtNum(kGifts[idx].price), ds];
+}
+
+static void WalletClearCache(void) {
+    [gGuestMap removeAllObjects];
+    [gArrived removeAllObjects];
+    [gSeat removeAllObjects];
+    GuestStop();
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u removeObjectForKey:V18_GUEST_KEY];
+    [u synchronize];
+    @try { [[TTRoomHud shared] reload]; } @catch (NSException *e) {}
+    TLog(ChStat, @"观众缓存已清空");
+}
+
+static void WalletMysteryOff(void) {
+    gLookMystery = NO;
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setBool:NO forKey:@"ttvc_look_mystery"];
+    [u synchronize];
+    LookLoad();
+    ApplyLookVisible();
+    TLog(ChLook, @"神秘人身份已关闭（本机）");
+}
+
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 17;
+static const NSInteger kBuildNo = 18;
 
 __attribute__((constructor)) static void TTVInit(void) {
     @autoreleasepool {
@@ -3881,6 +5465,7 @@ __attribute__((constructor)) static void TTVInit(void) {
         FeatLoad();
         FakeInitDefaults();
         LookLoad();
+        WalletLoad();
 
         NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
         NSInteger build = [u integerForKey:@"ttvc_build"];
@@ -3909,6 +5494,14 @@ __attribute__((constructor)) static void TTVInit(void) {
         TLog(ChCore, @"崩溃日志：%@", CrashLogPath());
 
         @try { InstallSpoof(); } @catch (NSException *e) { TLog(ChSpoof, @"安装异常 %@", e.reason); }
+
+        // v18：这三件必须在 App 拉广告之前装好，不能等 1.2 秒后的 InstallAllHooks
+        @try { InstallSplashKill(); }
+        @catch (NSException *e) { TLog(ChSplash, @"开屏接管异常 %@", e.reason); }
+        @try { InstallWindowLongPress(); }
+        @catch (NSException *e) { TLog(ChCore, @"长按接管异常 %@", e.reason); }
+        @try { InstallGuestCacheHook(); }
+        @catch (NSException *e) { TLog(ChStat, @"观众缓存异常 %@", e.reason); }
 
         BOOL suspect = CrashGuard();
         if (suspect) {
