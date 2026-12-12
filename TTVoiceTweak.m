@@ -448,16 +448,50 @@ static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlo
     if (cut_) TLog((feat == FeatRecall) ? ChRevoke : kFeat[feat].ch,                  \
                    @"已拦下 %c[%@ %@]", sig, cn, sn);
 
-#define CALL_VOID(ARGD, ARGS)                                                         \
+#define CALL0_VOID                                                                    \
     if (!cut_) {                                                                      \
-        @try { ((void (*)(id, SEL ARGD))orig)(self, _cmd ARGS); }                      \
+        @try { ((void (*)(id, SEL))orig)(self, _cmd); }                               \
         @catch (NSException *e) {}                                                    \
     }
 
-#define CALL_BOOL(ARGD, ARGS)                                                         \
+#define CALL1_VOID(A1)                                                                \
+    if (!cut_) {                                                                      \
+        @try { ((void (*)(id, SEL, uint64_t))orig)(self, _cmd, A1); }                 \
+        @catch (NSException *e) {}                                                    \
+    }
+
+#define CALL2_VOID(A1, A2)                                                            \
+    if (!cut_) {                                                                      \
+        @try { ((void (*)(id, SEL, uint64_t, uint64_t))orig)(self, _cmd, A1, A2); }   \
+        @catch (NSException *e) {}                                                    \
+    }
+
+#define CALL3_VOID(A1, A2, A3)                                                        \
+    if (!cut_) {                                                                      \
+        @try { ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t))orig)                \
+                 (self, _cmd, A1, A2, A3); }                                          \
+        @catch (NSException *e) {}                                                    \
+    }
+
+#define CALL4_VOID(A1, A2, A3, A4)                                                    \
+    if (!cut_) {                                                                      \
+        @try { ((void (*)(id, SEL, uint64_t, uint64_t, uint64_t, uint64_t))orig)      \
+                 (self, _cmd, A1, A2, A3, A4); }                                      \
+        @catch (NSException *e) {}                                                    \
+    }
+
+#define CALL1_BOOL(A1)                                                                \
     BOOL r_ = NO;                                                                     \
     if (!cut_) {                                                                      \
-        @try { r_ = ((BOOL (*)(id, SEL ARGD))orig)(self, _cmd ARGS); }                 \
+        @try { r_ = ((BOOL (*)(id, SEL, uint64_t))orig)(self, _cmd, A1); }            \
+        @catch (NSException *e) {}                                                    \
+    }                                                                                 \
+    return r_;
+
+#define CALL2_BOOL(A1, A2)                                                            \
+    BOOL r_ = NO;                                                                     \
+    if (!cut_) {                                                                      \
+        @try { r_ = ((BOOL (*)(id, SEL, uint64_t, uint64_t))orig)(self, _cmd, A1, A2); } \
         @catch (NSException *e) {}                                                    \
     }                                                                                 \
     return r_;
@@ -467,7 +501,7 @@ static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlo
             method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd) {
                 HIT_PRE();
                 if (feat == FeatGift) HideAnimView(self);
-                CALL_VOID(, );
+                CALL0_VOID;
             }));
             break;
         }
@@ -476,12 +510,12 @@ static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlo
                 method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1) {
                     HIT_PRE();
                     if (feat == FeatGift) HideAnimView(self);
-                    CALL_VOID(, uint64_t a1, a1);
+                    CALL1_VOID(a1);
                 }));
             } else {
                 method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, SEL _cmd, uint64_t a1) {
                     HIT_PRE();
-                    CALL_BOOL(, uint64_t a1, a1);
+                    CALL1_BOOL(a1);
                 }));
             }
             break;
@@ -497,12 +531,12 @@ static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlo
                     }
                     HIT_PRE();
                     if (feat == FeatGift) HideAnimView(self);
-                    CALL_VOID(, uint64_t a1, uint64_t a2, a1, a2);
+                    CALL2_VOID(a1, a2);
                 }));
             } else {
                 method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, SEL _cmd, uint64_t a1, uint64_t a2) {
                     HIT_PRE();
-                    CALL_BOOL(, uint64_t a1, uint64_t a2, a1, a2);
+                    CALL2_BOOL(a1, a2);
                 }));
             }
             break;
@@ -510,21 +544,26 @@ static void HookMethod(Class cls, SEL sel, BOOL isMeta, TTFeat feat, BOOL canBlo
         case 3: {
             method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1, uint64_t a2, uint64_t a3) {
                 HIT_PRE();
-                CALL_VOID(, uint64_t a1, uint64_t a2, uint64_t a3, a1, a2, a3);
+                CALL3_VOID(a1, a2, a3);
             }));
             break;
         }
         default: {
             method_setImplementation(m, imp_implementationWithBlock(^(id self, SEL _cmd, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
                 HIT_PRE();
-                CALL_VOID(, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, a1, a2, a3, a4);
+                CALL4_VOID(a1, a2, a3, a4);
             }));
             break;
         }
     }
 #undef HIT_PRE
-#undef CALL_VOID
-#undef CALL_BOOL
+#undef CALL0_VOID
+#undef CALL1_VOID
+#undef CALL2_VOID
+#undef CALL3_VOID
+#undef CALL4_VOID
+#undef CALL1_BOOL
+#undef CALL2_BOOL
 
     gHookOK++;
     gFeatHook[feat]++;
