@@ -39,6 +39,18 @@ jobs:
           if otool -L TTVoiceTweak.dylib | grep -q Security.framework; then echo "ERROR: 仍链接 Security"; exit 1; fi
           echo "OK: 未链接 Security"
 
+      - name: Ad-hoc sign dylib
+        run: |
+          set -e
+          codesign --force --sign - --timestamp=none TTVoiceTweak.dylib
+          echo "--- 签名信息 ---"
+          codesign -dvv TTVoiceTweak.dylib 2>&1 | head -15
+          echo "--- LC_CODE_SIGNATURE 必须存在 ---"
+          if ! otool -l TTVoiceTweak.dylib | grep -q LC_CODE_SIGNATURE; then
+            echo "ERROR: 缺少 LC_CODE_SIGNATURE，dyld 会拒载"; exit 1
+          fi
+          echo "OK: 已 ad-hoc 签名"
+
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
