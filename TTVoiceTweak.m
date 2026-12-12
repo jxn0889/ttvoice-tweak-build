@@ -998,7 +998,15 @@ static void GiftRecord(id animator) {
     NSTimeInterval now = CFAbsoluteTimeGetCurrent();
     if (now - gGiftLast < 0.25) return;
     gGiftLast = now;
-    dispatch_async(dispatch_get_main_queue(), ^{ UpdateStatLabel(); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // 房间可能换了窗口（进房会新开 window），把浮窗重新挂到当前 key window 顶层
+        if (FeatOn(FeatGiftStat)) {
+            UIWindow *kw = KeyWin();
+            if (kw && gStatView.superview != kw) ShowStatWindow(YES);
+            else if (gStatView.superview) [gStatView.superview bringSubviewToFront:gStatView];
+        }
+        UpdateStatLabel();
+    });
 
     if (gGiftCount <= 6) {
         TLog(ChStat, @"礼物：%@ 价值 %lld（累计 %lu 件）", who, add, (unsigned long)gGiftCount);
