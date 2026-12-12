@@ -1,5 +1,5 @@
 //
-//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v15
+//  TTVoiceTweak.m — TT语音 6.90.0 增强模块 v16
 //
 //  v13 相对 v12 的变化：
 //    1. 功能从 3 个扩到 11 个，全部表驱动（kFeat[] 一张表决定面板、开关、日志通道）。
@@ -53,6 +53,7 @@ typedef NS_ENUM(NSInteger, TTLogCh) {
     ChStat,       // 礼物统计
     ChWelcome,    // 自动欢迎语
     ChEnterTip,   // 进场提示
+    ChLook,       // 外观（会员 / 贵族 / 神秘人）
     ChCount
 };
 
@@ -78,6 +79,7 @@ static NSString *ChName(TTLogCh c) {
         case ChStat:   return @"礼物统计";
         case ChWelcome: return @"欢迎语";
         case ChEnterTip: return @"进场提示";
+        case ChLook:   return @"外观";
         default:       return @"其他";
     }
 }
@@ -95,6 +97,7 @@ static NSUInteger ChCap(TTLogCh c) {
         case ChKeyword: return 60;
         case ChBarrage: return 40;
         case ChBadge:  return 40;
+        case ChLook:   return 40;
         default:       return 30;
     }
 }
@@ -196,6 +199,7 @@ static const FeatMeta kFeat[FeatCount] = {
 };
 
 static BOOL gFeat[FeatCount];
+static void LookLoad(void);          // 外观配置重载（定义在「外观」段）
 static NSString *FKey(TTFeat f) { return [NSString stringWithUTF8String:kFeat[f].key]; }
 static NSString *FName(TTFeat f) { return [NSString stringWithUTF8String:kFeat[f].title]; }
 
@@ -212,6 +216,7 @@ static void FeatSet(TTFeat f, BOOL on) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     [u setObject:@(on) forKey:FKey(f)];
     [u synchronize];
+    LookLoad();
 }
 
 static BOOL FeatOn(TTFeat f) { return gFeat[f]; }
@@ -628,20 +633,22 @@ typedef struct {
 } FakeMeta;
 
 static const FakeMeta kFake[] = {
-    {"ttvc_fake_like",    "帖子点赞数",  888,    NO,  FeatPostFake,    "本地显示，服务器不变"},
-    {"ttvc_fake_share",   "帖子分享数",  66,     NO,  FeatPostFake,    "本地显示，服务器不变"},
-    {"ttvc_fake_comment", "帖子评论数",  99,     NO,  FeatPostFake,    "本地显示，服务器不变"},
-    {"ttvc_fake_view",    "帖子浏览数",  5200,   NO,  FeatPostFake,    "本地显示，服务器不变"},
-    {"ttvc_fake_fans",    "粉丝数",      128000, NO,  FeatProfileFake, "我的主页 / 个人卡"},
-    {"ttvc_fake_follow",  "关注数",      88,     NO,  FeatProfileFake, "我的主页 / 个人卡"},
-    {"ttvc_fake_posts",   "动态数",      66,     NO,  FeatProfileFake, "我的主页 / 个人卡"},
-    {"ttvc_fake_likes",   "获赞数",      999999, NO,  FeatProfileFake, "我的主页 / 个人卡"},
-    {"ttvc_fake_level",   "成长等级",    66,     NO,  FeatProfileFake, "等级徽章"},
-    {"ttvc_fake_rich",    "财富等级",    88,     NO,  FeatProfileFake, "财富 / 贵族展示位"},
-    {"ttvc_fake_charm",   "魅力等级",    88,     NO,  FeatProfileFake, "魅力展示位"},
-    {"ttvc_fake_vip",     "会员等级",    8,      NO,  FeatProfileFake, "会员 / 贵族标识位"},
-    {"ttvc_fake_nick",    "昵称",        0,      YES, FeatProfileFake, "留空 = 不改"},
-    {"ttvc_fake_sign",    "个性签名",    0,      YES, FeatProfileFake, "留空 = 不改"},
+    {"ttvc_fake_like",    "帖子点赞数",   0, NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_share",   "帖子分享数",   0, NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_comment", "帖子评论数",   0, NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_view",    "帖子浏览数",   0, NO,  FeatPostFake,    "本地显示，服务器不变"},
+    {"ttvc_fake_fans",    "粉丝数",       0, NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_follow",  "关注数",       0, NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_posts",   "动态数",       0, NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_likes",   "获赞数",       0, NO,  FeatProfileFake, "我的主页 / 个人卡"},
+    {"ttvc_fake_visitors","看过我的人数", 0, NO,  FeatProfileFake, "「XX 人看过我」那个数字"},
+    {"ttvc_fake_newvis",  "未读访客数",   0, NO,  FeatProfileFake, "没看过的那部分（新访客）"},
+    {"ttvc_fake_level",   "成长等级",     0, NO,  FeatProfileFake, "等级徽章"},
+    {"ttvc_fake_rich",    "财富等级",     0, NO,  FeatProfileFake, "财富展示位"},
+    {"ttvc_fake_charm",   "魅力等级",     0, NO,  FeatProfileFake, "魅力展示位"},
+    {"ttvc_fake_vip",     "会员等级",     0, NO,  FeatProfileFake, "会员 / 贵族标识位"},
+    {"ttvc_fake_nick",    "昵称",         0, YES, FeatProfileFake, "留空 = 不改"},
+    {"ttvc_fake_sign",    "个性签名",     0, YES, FeatProfileFake, "留空 = 不改"},
 };
 static const int kFakeCount = (int)(sizeof(kFake) / sizeof(kFake[0]));
 
@@ -650,14 +657,27 @@ static NSString *FakeKey(int i) {
     return [NSString stringWithUTF8String:kFake[i].key];
 }
 
+static int FakeIdx(const char *key) {
+    for (int i = 0; i < kFakeCount; i++) {
+        if (strcmp(kFake[i].key, key) == 0) return i;
+    }
+    return -1;
+}
+
 static void FakeInitDefaults(void) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    NSInteger ver = [u integerForKey:@"ttvc_fake_ver"];
     for (int i = 0; i < kFakeCount; i++) {
         NSString *k = FakeKey(i);
-        if ([u objectForKey:k]) continue;
-        if (kFake[i].isText) [u setObject:@"" forKey:k];
-        else                 [u setObject:@(kFake[i].def) forKey:k];
+        BOOL has = ([u objectForKey:k] != nil);
+        if (kFake[i].isText) {
+            if (!has) [u setObject:@"" forKey:k];
+        } else if (!has || ver < 2) {
+            // v16：数字默认值统一改成 0，方便直接往上改；旧版本残留的大数字一次性归零
+            [u setObject:@(kFake[i].def) forKey:k];
+        }
     }
+    if (ver < 2) [u setInteger:2 forKey:@"ttvc_fake_ver"];
     [u synchronize];
 }
 
@@ -672,6 +692,7 @@ static void FakeSetInt(NSString *key, NSInteger v) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     [u setObject:@(v) forKey:key];
     [u synchronize];
+    LookLoad();
 }
 
 static NSString *FakeStr(NSString *key) {
@@ -686,6 +707,7 @@ static void FakeSetStr(NSString *key, NSString *v) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     [u setObject:(v ?: @"") forKey:key];
     [u synchronize];
+    LookLoad();
 }
 
 static void ApplyStatVisible(void);
@@ -1040,6 +1062,471 @@ static void InstallGiftStatHooks(void) {
     gFeatHook[FeatGiftStat]++;
 }
 
+
+#pragma mark - 外观：本地会员 / 贵族 / 神秘人
+
+// 这一段的定位：所有「会员 / 贵族 / 神秘人」的标识、卡片、文案都只在本机渲染，
+// 不伪造请求、不改服务端数据，因此不会产生「看起来开通了但一点就报错」的情况：
+// 数字与文案是我们自己画的，图片是我们自己渲染的，状态位只覆盖本地 getter。
+
+typedef NS_ENUM(NSInteger, TTMemberKind) {
+    TTMemberOff = 0,
+    TTMemberSuperPlayer,
+    TTMemberSVIP,
+    TTMemberYearSVIP
+};
+
+static NSString *const kLookNobleTitles[9] = {
+    @"", @"少爵", @"男爵", @"子爵", @"伯爵", @"侯爵", @"公爵", @"亲王", @"国王"
+};
+#define kLookNobleTitleCount 9
+
+static NSInteger gLookMember;        // 0 关 / 1 超级玩家 / 2 SVIP / 3 年费 SVIP
+static NSInteger gLookNoble;         // 0 关 / 1..8 称号
+static NSInteger gLookNobleValue;    // 贵族值
+static NSInteger gLookNobleDays;     // 剩余天数
+static NSString *gLookNobleBottom;   // 底部文案
+static BOOL      gLookMystery;       // 神秘人身份
+static NSInteger gLookMysteryLevel;  // 神秘人等级
+static BOOL      gLookChip;          // 徽章浮层
+static BOOL      gLookCard;          // 贵族卡浮层
+static BOOL      gLookTextOn;        // 文本替换总闸（热路径用）
+static NSInteger gFakeVisitors = -2; // 看过我的人数
+static NSInteger gFakeNewVis = -2;   // 未读访客
+static NSUInteger gLookTextHits;
+
+static void LookSetInt(NSString *key, NSInteger v) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setInteger:v forKey:key];
+    [u synchronize];
+}
+
+static void LookSetStr(NSString *key, NSString *v) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    [u setObject:(v ?: @"") forKey:key];
+    [u synchronize];
+}
+
+static void LookLoad(void) {
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    gLookMember = [u integerForKey:@"ttvc_look_member"];
+    gLookNoble = [u integerForKey:@"ttvc_look_noble"];
+    if (gLookNoble < 0 || gLookNoble >= kLookNobleTitleCount) gLookNoble = 0;
+    gLookNobleValue = [u integerForKey:@"ttvc_look_noble_value"];
+    gLookNobleDays = [u integerForKey:@"ttvc_look_noble_days"];
+    NSString *b = [u stringForKey:@"ttvc_look_noble_bottom"];
+    gLookNobleBottom = b.length ? b : @"已成为贵族";
+    gLookMystery = [u boolForKey:@"ttvc_look_mystery"];
+    gLookMysteryLevel = [u integerForKey:@"ttvc_look_mystery_level"];
+    if (gLookMysteryLevel <= 0) gLookMysteryLevel = 1;
+    gLookChip = [u boolForKey:@"ttvc_look_chip"];
+    gLookCard = [u boolForKey:@"ttvc_look_card"];
+    gFakeVisitors = FakeInt(@"ttvc_fake_visitors");
+    gFakeNewVis = FakeInt(@"ttvc_fake_newvis");
+    gLookTextOn = (gLookMember > 0) || (gLookNoble > 0) || gLookMystery || gLookChip || gLookCard
+                  || (gFeat[FeatProfileFake] && gFakeVisitors >= 0);
+}
+
+static NSString *LookNobleTitle(NSInteger lv) {
+    if (lv <= 0 || lv >= kLookNobleTitleCount) return @"";
+    return kLookNobleTitles[lv];
+}
+
+/// 本地渲染徽章：渐变底 + 皇冠（或面具）+ 文字，全部 Core Graphics 画出来
+static UIImage *LookBadge(NSString *title, NSInteger style) {
+    static NSMutableDictionary *cache;
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    NSString *key = [NSString stringWithFormat:@"%ld|%@", (long)style, title];
+    UIImage *hit = cache[key];
+    if (hit) return hit;
+
+    UIColor *c1 = nil, *c2 = nil;
+    switch (style) {
+        case 1: c1 = [UIColor colorWithRed:0.42 green:0.27 blue:0.92 alpha:1];
+                c2 = [UIColor colorWithRed:0.16 green:0.62 blue:0.98 alpha:1]; break;
+        case 2: c1 = [UIColor colorWithRed:1.00 green:0.79 blue:0.31 alpha:1];
+                c2 = [UIColor colorWithRed:0.90 green:0.45 blue:0.09 alpha:1]; break;
+        case 3: c1 = [UIColor colorWithRed:0.97 green:0.36 blue:0.26 alpha:1];
+                c2 = [UIColor colorWithRed:1.00 green:0.76 blue:0.21 alpha:1]; break;
+        case 4: c1 = [UIColor colorWithRed:0.24 green:0.21 blue:0.16 alpha:1];
+                c2 = [UIColor colorWithRed:0.72 green:0.56 blue:0.22 alpha:1]; break;
+        default: c1 = [UIColor colorWithRed:0.19 green:0.19 blue:0.24 alpha:1];
+                 c2 = [UIColor colorWithRed:0.44 green:0.31 blue:0.64 alpha:1]; break;
+    }
+
+    CGSize sz = CGSizeMake(120, 40);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    UIImage *img = [[[UIGraphicsImageRenderer alloc] initWithSize:sz format:fmt]
+        imageWithActions:^(UIGraphicsImageRendererContext *rc) {
+        CGContextRef c = rc.CGContext;
+        CGRect box = CGRectMake(1.5, 1.5, sz.width - 3, sz.height - 3);
+        UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:box
+                                                         cornerRadius:(sz.height - 3) / 2.0];
+        [c saveGState];
+        [p addClip];
+        CGColorSpaceRef sp = CGColorSpaceCreateDeviceRGB();
+        CGColorRef cols[2] = { c1.CGColor, c2.CGColor };
+        CFArrayRef arr = CFArrayCreate(NULL, (const void **)cols, 2, &kCFTypeArrayCallBacks);
+        CGGradientRef g = CGGradientCreateWithColors(sp, arr, NULL);
+        CGContextDrawLinearGradient(c, g, CGPointMake(0, 0), CGPointMake(sz.width, sz.height), 0);
+        CGGradientRelease(g);
+        CFRelease(arr);
+        CGColorSpaceRelease(sp);
+        [c restoreGState];
+
+        [[UIColor colorWithWhite:1 alpha:0.45] setStroke];
+        p.lineWidth = 1.2;
+        [p stroke];
+
+        CGFloat iconX = 9;
+        if (style == 5) {
+            [[UIColor colorWithWhite:1 alpha:0.93] setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(iconX, 11, 22, 18)] fill];
+            [[UIColor colorWithWhite:0 alpha:0.85] setFill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(iconX + 5, 16, 4.5, 4.5)] fill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(iconX + 13, 16, 4.5, 4.5)] fill];
+        } else {
+            UIBezierPath *cr = [UIBezierPath new];
+            [cr moveToPoint:CGPointMake(iconX, 27)];
+            [cr addLineToPoint:CGPointMake(iconX + 1.5, 13)];
+            [cr addLineToPoint:CGPointMake(iconX + 6, 20)];
+            [cr addLineToPoint:CGPointMake(iconX + 10.5, 11)];
+            [cr addLineToPoint:CGPointMake(iconX + 15, 20)];
+            [cr addLineToPoint:CGPointMake(iconX + 19.5, 13)];
+            [cr addLineToPoint:CGPointMake(iconX + 21, 27)];
+            [cr closePath];
+            [[UIColor colorWithWhite:1 alpha:0.95] setFill];
+            [cr fill];
+        }
+
+        NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+        ps.alignment = NSTextAlignmentCenter;
+        CGFloat len = (CGFloat)title.length;
+        CGFloat fs = len <= 2 ? 16.0 : (len <= 3 ? 13.5 : 11.0);
+        NSDictionary *at = @{ NSFontAttributeName: [UIFont systemFontOfSize:fs weight:UIFontWeightHeavy],
+                              NSForegroundColorAttributeName: [UIColor whiteColor],
+                              NSParagraphStyleAttributeName: ps };
+        [title drawInRect:CGRectMake(iconX + 24, (sz.height - fs - 5) / 2.0,
+                                     sz.width - iconX - 24 - 9, fs + 5)
+           withAttributes:at];
+    }];
+    if (img) cache[key] = img;
+    return img;
+}
+
+static UIImage *LookMemberImage(void) {
+    if (gLookMember == TTMemberSuperPlayer) return LookBadge(@"超级玩家", 1);
+    if (gLookMember == TTMemberSVIP)        return LookBadge(@"SVIP", 2);
+    if (gLookMember == TTMemberYearSVIP)    return LookBadge(@"SVIP·年费", 3);
+    return nil;
+}
+
+static UIImage *LookNobleImage(void) {
+    if (gLookNoble <= 0) return nil;
+    return LookBadge(LookNobleTitle(gLookNoble), 4);
+}
+
+static UIImage *LookMysteryImage(void) {
+    if (!gLookMystery) return nil;
+    return LookBadge(@"神秘人", 5);
+}
+
+/// 文本替换：只认非常具体的文案，避免误伤别的倒计时 / 数字
+static NSString *LookRewriteText(NSString *text) {
+    if (!gLookTextOn || text.length == 0 || text.length > 40) return text;
+    if (gLookNoble > 0) {
+        if ([text containsString:@"暂未成为贵族"] || [text containsString:@"还未成为贵族"] ||
+            [text containsString:@"还不是贵族"] || [text containsString:@"未开通贵族"] ||
+            ([text containsString:@"开通贵族"] && text.length <= 8)) {
+            return gLookNobleBottom;
+        }
+        if ([text containsString:@"贵族值"]) {
+            return [NSString stringWithFormat:@"贵族值 %ld", (long)gLookNobleValue];
+        }
+        if ([text containsString:@"剩余"] && [text containsString:@"天"] &&
+            ![text containsString:@"秒"]) {
+            return [NSString stringWithFormat:@"剩余 %ld 天", (long)gLookNobleDays];
+        }
+    }
+    BOOL hasDigit = NO;
+    for (NSUInteger k = 0; k < text.length && k < 14; k++) {
+        unichar c = [text characterAtIndex:k];
+        if (c >= '0' && c <= '9') { hasDigit = YES; break; }
+    }
+    if (gFeat[FeatProfileFake] && gFakeVisitors >= 0 &&
+        ([text containsString:@"看过我"] || ([text containsString:@"访客"] && hasDigit))) {
+        NSInteger nv = (gFakeNewVis >= 0) ? gFakeNewVis : 0;
+        if ([text containsString:@"新"] || [text containsString:@"未读"]) {
+            return [NSString stringWithFormat:@"%ld 位新访客", (long)nv];
+        }
+        return [NSString stringWithFormat:@"%ld 人看过我", (long)gFakeVisitors];
+    }
+    if (gLookMystery && [text containsString:@"神秘人"] &&
+        ([text containsString:@"未开启"] || [text containsString:@"未开通"])) {
+        return @"神秘人已开启";
+    }
+    return text;
+}
+
+#pragma mark 徽章浮层 / 贵族卡
+
+@interface TTLookBar : UIView
+- (void)reload;
+@end
+
+@implementation TTLookBar {
+    UIStackView *_row;
+    UIView      *_card;
+    UILabel     *_t1, *_t2, *_t3, *_t4;
+}
+
+- (UILabel *)lab:(CGRect)f size:(CGFloat)sz weight:(UIFontWeight)w color:(UIColor *)c {
+    UILabel *l = [[UILabel alloc] initWithFrame:f];
+    l.font = [UIFont systemFontOfSize:sz weight:w];
+    l.textColor = c;
+    l.numberOfLines = 1;
+    return l;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.backgroundColor = [UIColor clearColor];
+
+    _row = [[UIStackView alloc] initWithFrame:CGRectMake(0, 0, frame.size.width, 24)];
+    _row.axis = UILayoutConstraintAxisHorizontal;
+    _row.spacing = 4;
+    _row.alignment = UIStackViewAlignmentCenter;
+    [self addSubview:_row];
+
+    _card = [[UIView alloc] initWithFrame:CGRectMake(0, 28, frame.size.width, 90)];
+    _card.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.84];
+    _card.layer.cornerRadius = 12;
+    _card.layer.cornerCurve = kCACornerCurveContinuous;
+    [self addSubview:_card];
+
+    CGFloat w = frame.size.width;
+    _t1 = [self lab:CGRectMake(10, 8, w - 20, 15) size:10.5 weight:UIFontWeightSemibold
+             color:[UIColor colorWithWhite:1 alpha:0.62]];
+    _t2 = [self lab:CGRectMake(10, 25, w - 20, 17) size:13 weight:UIFontWeightBold
+             color:[UIColor whiteColor]];
+    _t3 = [self lab:CGRectMake(10, 44, w - 20, 15) size:11.5 weight:UIFontWeightRegular
+             color:[UIColor colorWithWhite:1 alpha:0.82]];
+    _t4 = [self lab:CGRectMake(10, 62, w - 20, 16) size:11.5 weight:UIFontWeightSemibold
+             color:[UIColor colorWithRed:1 green:0.84 blue:0.45 alpha:1]];
+    for (UILabel *l in @[_t1, _t2, _t3, _t4]) [_card addSubview:l];
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPan:)];
+    [self addGestureRecognizer:pan];
+    return self;
+}
+
+- (void)onPan:(UIPanGestureRecognizer *)g {
+    UIView *sup = self.superview;
+    if (!sup) return;
+    CGPoint t = [g translationInView:sup];
+    CGPoint c = self.center;
+    c.x += t.x;
+    c.y += t.y;
+    CGFloat hw = self.bounds.size.width / 2.0;
+    c.x = MAX(hw + 4, MIN(c.x, sup.bounds.size.width - hw - 4));
+    c.y = MAX(self.bounds.size.height / 2.0 + 44, MIN(c.y, sup.bounds.size.height - 60));
+    self.center = c;
+    [g setTranslation:CGPointZero inView:sup];
+}
+
+- (void)reload {
+    for (UIView *v in [_row.arrangedSubviews copy]) {
+        [_row removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    NSMutableArray<NSArray *> *items = [NSMutableArray array];
+    UIImage *mi = LookMemberImage();
+    if (mi) [items addObject:@[mi, @72]];
+    UIImage *ni = LookNobleImage();
+    if (ni) [items addObject:@[ni, @64]];
+    UIImage *yi = LookMysteryImage();
+    if (yi) [items addObject:@[yi, @64]];
+    for (NSArray *pair in items) {
+        UIImageView *iv = [[UIImageView alloc] initWithImage:pair[0]];
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.frame = CGRectMake(0, 0, [pair[1] doubleValue], 24);
+        [iv.widthAnchor constraintEqualToConstant:[pair[1] doubleValue]].active = YES;
+        [iv.heightAnchor constraintEqualToConstant:24].active = YES;
+        [_row addArrangedSubview:iv];
+    }
+    _row.hidden = (items.count == 0);
+
+    BOOL cardOn = gLookCard && (gLookNoble > 0 || gLookMember > 0 || gLookMystery);
+    _card.hidden = !cardOn;
+    if (cardOn) {
+        _t1.text = gLookNoble > 0 ? [@"贵族 · " stringByAppendingString:LookNobleTitle(gLookNoble)]
+                                  : @"贵族特权";
+        _t2.text = [NSString stringWithFormat:@"贵族值 %ld", (long)gLookNobleValue];
+        _t3.text = [NSString stringWithFormat:@"剩余 %ld 天", (long)gLookNobleDays];
+        _t4.text = gLookNobleBottom;
+        _t2.hidden = (gLookNoble <= 0);
+        _t3.hidden = (gLookNoble <= 0);
+        _t4.hidden = (gLookNoble <= 0);
+    }
+
+    CGFloat h = (cardOn ? (28 + 90) : (items.count ? 24 : 0));
+    CGRect f = self.frame;
+    f.size.height = h;
+    self.frame = f;
+}
+
+@end
+
+static TTLookBar *gLookBar;
+
+static void ShowLookView(BOOL on) {
+    LookLoad();
+    if (!on) {
+        if (gLookBar) { [gLookBar removeFromSuperview]; gLookBar = nil; }
+        return;
+    }
+    UIWindow *w = KeyWin();
+    if (!w) return;
+    if (!gLookBar) gLookBar = [[TTLookBar alloc] initWithFrame:CGRectMake(14, 92, 196, 24)];
+    if (gLookBar.superview != w) [w addSubview:gLookBar];
+    [w bringSubviewToFront:gLookBar];
+    [gLookBar reload];
+}
+
+static void ApplyLookVisible(void) {
+    ShowLookView(gLookChip || gLookCard);
+}
+
+#pragma mark 外观 hook：图片替换 + 状态位
+
+static IMP gOrigImageNamed;
+static NSUInteger gImgSwapHits;
+
+static id TTVImageNamed(id self, SEL _cmd, NSString *name) {
+    if (gLookTextOn && name.length && name.length < 64) {
+        NSString *n = [name lowercaseString];
+        UIImage *img = nil;
+        if ([n containsString:@"svip"] && (gLookMember == TTMemberSVIP || gLookMember == TTMemberYearSVIP)) {
+            img = LookMemberImage();
+        } else if (([n containsString:@"superplayer"] || [n containsString:@"super_player"] ||
+                    [n containsString:@"sp_level"] || [n containsString:@"sp_icon"]) && gLookMember >= 1) {
+            img = LookMemberImage();
+        } else if (([n containsString:@"noble"] || [n containsString:@"nobil"]) && gLookNoble > 0) {
+            img = LookNobleImage();
+        } else if (([n containsString:@"mystery"] || [n containsString:@"ukw"]) && gLookMystery) {
+            img = LookMysteryImage();
+        }
+        if (img) {
+            gImgSwapHits++;
+            if (gImgSwapHits <= 12) TLog(ChLook, @"替换图标 %@", name);
+            return img;
+        }
+    }
+    return ((id (*)(id, SEL, NSString *))gOrigImageNamed)(self, _cmd, name);
+}
+
+static void InstallFakeBool(Class c, const char *selName, BOOL (^want)(void)) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+    NSString *tag = [NSString stringWithFormat:@"-[%@ %s] → 状态伪装",
+                     [NSString stringWithUTF8String:class_getName(c)], selName];
+    if (MethodTaken(m, tag)) return;
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self) {
+        if (want && want()) return YES;
+        return ((BOOL (*)(id, SEL))orig)(self, sel);
+    }));
+    gHookOK++;
+}
+
+static void InstallFakeU64(Class c, const char *selName, uint64_t (^want)(void)) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+    NSString *tag = [NSString stringWithFormat:@"-[%@ %s] → 数值伪装",
+                     [NSString stringWithUTF8String:class_getName(c)], selName];
+    if (MethodTaken(m, tag)) return;
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^uint64_t(id self) {
+        uint64_t v = want ? want() : 0;
+        if (v) return v;
+        return ((uint64_t (*)(id, SEL))orig)(self, sel);
+    }));
+    gHookOK++;
+}
+
+static void InstallLookHooks(void) {
+    LookLoad();
+
+    // 会员 / 超级玩家：状态位
+    Class lv = objc_getClass("TTSuperPlayerLevel");
+    if (lv) {
+        InstallFakeBool(lv, "isSvip", ^BOOL {
+            return gLookMember == TTMemberSVIP || gLookMember == TTMemberYearSVIP;
+        });
+        InstallFakeBool(lv, "isSuperPlayer", ^BOOL { return gLookMember >= 1; });
+        InstallFakeBool(lv, "isYearMember", ^BOOL { return gLookMember == TTMemberYearSVIP; });
+        InstallFakeU64(lv, "spLevel", ^uint64_t { return gLookMember >= 1 ? 9 : 0; });
+    } else gHookMiss++;
+
+    Class sp = objc_getClass("TTSuperPlayer");
+    if (sp) {
+        InstallFakeBool(sp, "isSuperPlayerActive", ^BOOL { return gLookMember >= 1; });
+        InstallFakeBool(sp, "isYearMembership", ^BOOL { return gLookMember == TTMemberYearSVIP; });
+        InstallFakeU64(sp, "getVipStatus", ^uint64_t { return gLookMember >= 1 ? 1 : 0; });
+        InstallFakeU64(sp, "getLevel", ^uint64_t { return gLookMember >= 1 ? 9 : 0; });
+        InstallFakeU64(sp, "getEntryStatus", ^uint64_t { return gLookMember >= 1 ? 1 : 0; });
+    }
+
+    // 贵族：等级 / 贵族值 / 可见
+    Class ni = objc_getClass("TTNobilityInfo");
+    if (ni) {
+        InstallFakeU64(ni, "level", ^uint64_t { return gLookNoble > 0 ? (uint64_t)gLookNoble : 0; });
+        InstallFakeU64(ni, "value", ^uint64_t { return gLookNoble > 0 ? (uint64_t)gLookNobleValue : 0; });
+        InstallFakeU64(ni, "keepValue", ^uint64_t { return gLookNoble > 0 ? (uint64_t)gLookNobleValue : 0; });
+        InstallFakeBool(ni, "visible", ^BOOL { return gLookNoble > 0; });
+    }
+
+    // 神秘人：身份 / 权限 / 到期时间
+    Class mi = objc_getClass("TTMysteryInfo");
+    if (mi) {
+        InstallFakeBool(mi, "isMystery", ^BOOL { return gLookMystery; });
+        InstallFakeBool(mi, "isMysteryOpen", ^BOOL { return gLookMystery; });
+    }
+    Class mp = objc_getClass("TTMysteryPermissionInfo");
+    if (mp) {
+        InstallFakeU64(mp, "status", ^uint64_t { return gLookMystery ? 1 : 0; });
+        InstallFakeU64(mp, "isOpen", ^uint64_t { return gLookMystery ? 1 : 0; });
+        InstallFakeU64(mp, "expireTime", ^uint64_t {
+            if (!gLookMystery) return 0;
+            NSTimeInterval t = [[NSDate date] timeIntervalSince1970] + gLookNobleDays * 86400.0;
+            return (uint64_t)t;
+        });
+    }
+
+    // 图标按名替换（SVIP / 超级玩家 / 贵族 / 神秘人）
+    Class img = objc_getClass("UIImage");
+    Method m = img ? class_getClassMethod(img, @selector(imageNamed:)) : NULL;
+    if (m) {
+        gOrigImageNamed = (IMP)method_getImplementation(m);
+        method_setImplementation(m, (IMP)TTVImageNamed);
+        gHookOK++;
+    } else gHookMiss++;
+
+    TLog(ChLook, @"外观 hook：会员=%@ 贵族=%@ 神秘人=%@ 浮层=%@",
+         gLookMember == 0 ? @"关" : (gLookMember == 1 ? @"超级玩家" :
+                                    (gLookMember == 2 ? @"SVIP" : @"年费SVIP")),
+         gLookNoble > 0 ? LookNobleTitle(gLookNoble) : @"关",
+         gLookMystery ? @"开" : @"关",
+         gLookChip ? @"开" : @"关");
+}
+
 #pragma mark - 进场提示 / 自动欢迎语
 
 static void (*oEnterInput)(id, SEL, id, BOOL);
@@ -1318,6 +1805,21 @@ static NSUInteger gKeywordHits;
 static void TTVSetText(id self, SEL _cmd, NSString *text) {
     // 热路径：私聊/公屏每次刷新都会走这里，必须最先做最便宜的判断，
     // 命中才写日志且限量，否则房间会被刷日志拖到卡死。
+    if (gLookTextOn && text.length && text.length <= 40) {
+        @try {
+            UIView *lv = (UIView *)self;
+            if (!(gPanelWin && lv.window == gPanelWin)) {
+                NSString *t2 = LookRewriteText(text);
+                if (t2 && t2 != text) {
+                    if (gLookTextHits < 20) {
+                        gLookTextHits++;
+                        TLog(ChLook, @"文案 %@ → %@", text, t2);
+                    }
+                    text = t2;
+                }
+            }
+        } @catch (NSException *e) {}
+    }
     if (!gFeat[FeatKeyword] || gKeywordsCount == 0 || text.length == 0 || text.length > 300) {
         if (gOrigLabelSetText) gOrigLabelSetText(self, _cmd, text);
         return;
@@ -1478,6 +1980,7 @@ static void InstallAllHooks(void) {
         @try { InstallFakeHooks(); }     @catch (NSException *e) { TLog(ChScan, @"伪装 hook 异常 %@", e.reason); }
         @try { InstallBadgeHooks(); }    @catch (NSException *e) { TLog(ChScan, @"红点 hook 异常 %@", e.reason); }
         @try { InstallRoomAdHooks(); }   @catch (NSException *e) { TLog(ChScan, @"房间广告 hook 异常 %@", e.reason); }
+        @try { InstallLookHooks(); }     @catch (NSException *e) { TLog(ChScan, @"外观 hook 异常 %@", e.reason); }
         @try { InstallKeywordHooks(); }  @catch (NSException *e) { TLog(ChScan, @"关键词 hook 异常 %@", e.reason); }
         @try { InstallBarrageHooks(); }  @catch (NSException *e) { TLog(ChScan, @"弹幕 hook 异常 %@", e.reason); }
         @try { InstallAdHooks(); }       @catch (NSException *e) { TLog(ChScan, @"广告 hook 异常 %@", e.reason); }
@@ -1585,7 +2088,7 @@ static NSString *StatusSection(void) {
 
 static NSString *FullReport(void) {
     NSMutableString *s = [NSMutableString string];
-    [s appendString:@"TT 增强 v15 · 多功能版\n"];
+    [s appendString:@"TT 增强 v16 · 多功能版\n"];
     [s appendFormat:@"宿主 %@ %@(%@)\n", [[NSBundle mainBundle] bundleIdentifier],
         gRealShort, gRealBuild];
     [s appendString:StatusSection()];
@@ -1725,12 +2228,15 @@ static UIView *ButtonRow(NSString *title, id target, SEL act) {
 static void HidePanel(void);
 
 @interface TTSPanelVC : UIViewController <UIGestureRecognizerDelegate>
+@property (nonatomic, copy)   void (^sheetSave)(NSString *text, NSInteger idx);
+@property (nonatomic, assign) NSInteger sheetSel;
 @end
 
 @implementation TTSPanelVC {
     UISegmentedControl *_seg;
     UIView *_pageFunc;
     UIView *_pageFake;
+    UIView *_pageLook;
     UIView *_pageLog;
     UITextView *_tv;
     UILabel *_stat;
@@ -1738,6 +2244,7 @@ static void HidePanel(void);
     TTLogCh _filter;
     NSMutableArray<UIButton *> *_chips;
     NSMutableArray<UIButton *> *_fakeBtns;
+    NSMutableDictionary<NSNumber *, UIButton *> *_lookBtns;
 }
 
 - (void)viewDidLoad {
@@ -1745,6 +2252,7 @@ static void HidePanel(void);
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _chips = [NSMutableArray array];
     _fakeBtns = [NSMutableArray array];
+    _lookBtns = [NSMutableDictionary dictionary];
     _filter = ChCore;
 
     // 自绘顶栏：不再依赖导航控制器，窗口直接承载
@@ -1752,7 +2260,7 @@ static void HidePanel(void);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
-    UILabel *title = RowLabel(@"TT 增强 v15", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    UILabel *title = RowLabel(@"TT 增强 v16", 17, UIFontWeightSemibold, [UIColor labelColor]);
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:title];
 
@@ -1772,7 +2280,7 @@ static void HidePanel(void);
     refresh.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:refresh];
 
-    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"伪装", @"日志"]];
+    _seg = [[UISegmentedControl alloc] initWithItems:@[@"功能", @"伪装", @"外观", @"日志"]];
     _seg.selectedSegmentIndex = 0;
     [_seg addTarget:self action:@selector(onSeg:) forControlEvents:UIControlEventValueChanged];
     _seg.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1780,9 +2288,11 @@ static void HidePanel(void);
 
     _pageFunc = [self buildFuncPage];
     _pageFake = [self buildFakePage];
+    _pageLook = [self buildLookPage];
     _pageLog  = [self buildLogPage];
     [self.view addSubview:_pageFunc];
     [self.view addSubview:_pageFake];
+    [self.view addSubview:_pageLook];
     [self.view addSubview:_pageLog];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
@@ -1807,7 +2317,7 @@ static void HidePanel(void);
         [_seg.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
         [_seg.heightAnchor constraintEqualToConstant:32],
     ]];
-    for (UIView *p in @[_pageFunc, _pageFake, _pageLog]) {
+    for (UIView *p in @[_pageFunc, _pageFake, _pageLook, _pageLog]) {
         [cs addObjectsFromArray:@[
             [p.topAnchor constraintEqualToAnchor:_seg.bottomAnchor constant:8],
             [p.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
@@ -1818,9 +2328,11 @@ static void HidePanel(void);
     [NSLayoutConstraint activateConstraints:cs];
 
     _pageFake.hidden = YES;
+    _pageLook.hidden = YES;
     _pageLog.hidden = YES;
 
     [self refreshFakeRows];
+    [self refreshLookRows];
     dispatch_async(dispatch_get_main_queue(), ^{ [self onRefresh]; });
 }
 
@@ -1962,13 +2474,14 @@ static void HidePanel(void);
     UIView *profCard = Card(@"我的主页 / 个人卡", @[
         [self fakeRow:4], [self fakeRow:5], [self fakeRow:6], [self fakeRow:7],
         [self fakeRow:8], [self fakeRow:9], [self fakeRow:10], [self fakeRow:11],
-    ]);
-    UIView *textCard = Card(@"文本", @[
         [self fakeRow:12], [self fakeRow:13],
     ]);
+    UIView *textCard = Card(@"文本", @[
+        [self fakeRow:14], [self fakeRow:15],
+    ]);
 
-    UILabel *note = RowLabel(@"点右边的数字直接改；填 -1 表示这一项不伪装。所有数字只改本机显示，"
-                             @"服务器和别人看到的仍是真实值，贵族特权与等级权益也不会真有。",
+    UILabel *note = RowLabel(@"点右边的数字直接改：默认都是 0，改成你要的数就行；填 -1 表示这一项不伪装。"
+                             @"所有数字只改本机显示，服务器和别人看到的仍是真实值。",
                              11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     note.numberOfLines = 0;
     UIView *noteCard = Card(@"说明", @[note]);
@@ -1998,40 +2511,399 @@ static void HidePanel(void);
     }
 }
 
+- (void)closeSheet {
+    [[self.view viewWithTag:9001] removeFromSuperview];
+    [[self.view viewWithTag:9003] removeFromSuperview];
+    [self.view endEditing:YES];
+    self.sheetSave = nil;
+}
+
+- (void)onSheetCancel:(id)sender { [self closeSheet]; }
+
+- (void)onSheetButton:(UIButton *)b {
+    if (b.tag == 9101) { [self closeSheet]; return; }
+    void (^save)(NSString *, NSInteger) = self.sheetSave;
+    if (b.tag == 9102) {
+        UITextField *tf = (UITextField *)[self.view viewWithTag:9002];
+        NSString *t = tf.text ?: @"";
+        NSInteger sel = self.sheetSel;
+        [self closeSheet];
+        if (save) save(t, sel);
+        return;
+    }
+    NSString *title = [b titleForState:UIControlStateNormal] ?: @"";
+    NSInteger idx = b.tag;
+    [self closeSheet];
+    if (save) save(title, idx);
+}
+
+// 面板内自绘弹层：不再用 UIAlertController。
+// 之前用系统 alert，面板本身在独立窗口里，alert 的转场和窗口切换互相等，
+// 表现就是「上一个弹窗没关掉，新的弹不出来」。
+- (void)sheetWithTitle:(NSString *)title
+                   sub:(NSString *)sub
+                  text:(NSString *)text
+               numeric:(BOOL)numeric
+               choices:(NSArray<NSString *> *)choices
+              selected:(NSInteger)sel
+                onSave:(void (^)(NSString *, NSInteger))save {
+    [self closeSheet];
+
+    UIView *dim = [[UIView alloc] initWithFrame:self.view.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.38];
+    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    dim.tag = 9001;
+    [self.view addSubview:dim];
+    [dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self
+                                                                    action:@selector(onSheetCancel:)]];
+
+    UIView *card = [[UIView alloc] initWithFrame:CGRectZero];
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 16;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.tag = 9003;
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:card];
+
+    UIStackView *col = [UIStackView new];
+    col.axis = UILayoutConstraintAxisVertical;
+    col.spacing = 10;
+    col.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:col];
+
+    [col addArrangedSubview:RowLabel(title, 16, UIFontWeightSemibold, [UIColor labelColor])];
+
+    if (choices.count) {
+        UIScrollView *list = [UIScrollView new];
+        list.showsVerticalScrollIndicator = YES;
+        list.translatesAutoresizingMaskIntoConstraints = NO;
+        UIStackView *inner = [UIStackView new];
+        inner.axis = UILayoutConstraintAxisVertical;
+        inner.spacing = 2;
+        inner.translatesAutoresizingMaskIntoConstraints = NO;
+        [list addSubview:inner];
+        NSInteger idx = 0;
+        for (NSString *opt in choices) {
+            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+            [b setTitle:opt forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont systemFontOfSize:15
+                                                    weight:(idx == sel ? UIFontWeightSemibold
+                                                                       : UIFontWeightRegular)];
+            [b setTitleColor:(idx == sel ? BrandBlue() : [UIColor labelColor])
+                    forState:UIControlStateNormal];
+            b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+            b.tag = idx;
+            [b.heightAnchor constraintEqualToConstant:38].active = YES;
+            [b addTarget:self action:@selector(onSheetButton:)
+                forControlEvents:UIControlEventTouchUpInside];
+            [inner addArrangedSubview:b];
+            idx++;
+        }
+        [NSLayoutConstraint activateConstraints:@[
+            [inner.topAnchor constraintEqualToAnchor:list.topAnchor],
+            [inner.leadingAnchor constraintEqualToAnchor:list.leadingAnchor constant:2],
+            [inner.trailingAnchor constraintEqualToAnchor:list.trailingAnchor constant:-2],
+            [inner.bottomAnchor constraintEqualToAnchor:list.bottomAnchor],
+            [inner.widthAnchor constraintEqualToAnchor:list.widthAnchor constant:-4],
+        ]];
+        [list.heightAnchor constraintEqualToConstant:MIN(300.0, choices.count * 40.0 + 4)].active = YES;
+        [col addArrangedSubview:list];
+    } else {
+        UITextField *tf = [UITextField new];
+        tf.text = text;
+        tf.tag = 9002;
+        tf.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightRegular];
+        tf.backgroundColor = [UIColor tertiarySystemGroupedBackgroundColor];
+        tf.layer.cornerRadius = 10;
+        tf.layer.cornerCurve = kCACornerCurveContinuous;
+        tf.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 1)];
+        tf.leftViewMode = UITextFieldViewModeAlways;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        if (numeric) tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        tf.translatesAutoresizingMaskIntoConstraints = NO;
+        [tf.heightAnchor constraintEqualToConstant:42].active = YES;
+        [col addArrangedSubview:tf];
+
+        if (sub.length) {
+            UILabel *sl = RowLabel(sub, 11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+            sl.numberOfLines = 0;
+            [col addArrangedSubview:sl];
+        }
+    }
+
+    UIStackView *btns = [UIStackView new];
+    btns.axis = UILayoutConstraintAxisHorizontal;
+    btns.distribution = UIStackViewDistributionFillEqually;
+    btns.spacing = 10;
+    for (NSInteger k = 0; k < 2; k++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = (k == 0 ? 9101 : 9102);
+        [b setTitle:(k == 0 ? @"取消" : @"保存") forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        [b setTitleColor:(k == 0 ? [UIColor secondaryLabelColor] : BrandBlue())
+                forState:UIControlStateNormal];
+        b.backgroundColor = [UIColor tertiarySystemGroupedBackgroundColor];
+        b.layer.cornerRadius = 10;
+        b.layer.cornerCurve = kCACornerCurveContinuous;
+        [b addTarget:self action:@selector(onSheetButton:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [btns addArrangedSubview:b];
+    }
+    [btns.heightAnchor constraintEqualToConstant:40].active = YES;
+    [col addArrangedSubview:btns];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor constant:(choices.count ? 0 : -70)],
+        [card.widthAnchor constraintEqualToConstant:300],
+        [col.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [col.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [col.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [col.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
+    ]];
+
+    self.sheetSave = save;
+    self.sheetSel = sel;
+
+    if (!choices.count) {
+        UITextField *tf = (UITextField *)[self.view viewWithTag:9002];
+        dispatch_async(dispatch_get_main_queue(), ^{ [tf becomeFirstResponder]; });
+    }
+}
+
 - (void)onFakeTap:(UIButton *)b {
     int i = (int)b.tag;
     if (i < 0 || i >= kFakeCount) return;
     NSString *key = FakeKey(i);
     NSString *title = [NSString stringWithUTF8String:kFake[i].title] ?: @"?";
-
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:title
-                         message:(kFake[i].isText ? @"留空 = 不伪装" : @"填 -1 = 这一项不伪装")
-                  preferredStyle:UIAlertControllerStyleAlert];
-    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        if (kFake[i].isText) tf.text = FakeStr(key) ?: @"";
-        else {
-            NSInteger v = FakeInt(key);
-            tf.text = [NSString stringWithFormat:@"%ld", (long)v];
-            tf.keyboardType = UIKeyboardTypeNumberPad;
-        }
-    }];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    BOOL isText = kFake[i].isText;
+    NSString *cur = isText ? (FakeStr(key) ?: @"")
+                           : [NSString stringWithFormat:@"%ld", (long)FakeInt(key)];
     __weak typeof(self) ws = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *a) {
-        NSString *t = ac.textFields.firstObject.text ?: @"";
-        t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (kFake[i].isText) {
-            FakeSetStr(key, t);
-        } else {
-            FakeSetInt(key, t.length ? (NSInteger)[t integerValue] : -1);
-        }
+    [self sheetWithTitle:title
+                     sub:(isText ? @"留空 = 不伪装" : @"填 -1 = 这一项不伪装；0 就是显示 0")
+                    text:cur
+                 numeric:!isText
+                 choices:nil
+                selected:0
+                  onSave:^(NSString *t, NSInteger idx) {
+        NSString *v = [t stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (isText) FakeSetStr(key, v);
+        else FakeSetInt(key, v.length ? (NSInteger)[v integerValue] : -1);
         TLog(kFake[i].feat == FeatPostFake ? ChPost : ChProfile,
-             @"%@ → %@", title, t.length ? t : @"不改");
+             @"%@ → %@", title, v.length ? v : @"不改");
         [ws refreshFakeRows];
-    }]];
-    [self presentViewController:ac animated:YES completion:nil];
+        if (gLookChip || gLookCard) ApplyLookVisible();
+    }];
+}
+
+#pragma mark 外观页
+
+- (UIView *)pickRow:(NSInteger)tag title:(NSString *)t sub:(NSString *)sub {
+    UIView *row = [UIView new];
+    UILabel *l = RowLabel(t, 15, UIFontWeightRegular, [UIColor labelColor]);
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:l];
+
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.tag = tag;
+    b.titleLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+    [b setTitleColor:BrandBlue() forState:UIControlStateNormal];
+    [b setTitle:@"—" forState:UIControlStateNormal];
+    [b addTarget:self action:@selector(onLookPick:) forControlEvents:UIControlEventTouchUpInside];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:b];
+    if (!_lookBtns) _lookBtns = [NSMutableDictionary dictionary];
+    _lookBtns[@(tag)] = b;
+
+    NSMutableArray *cs = [NSMutableArray arrayWithArray:@[
+        [l.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [l.topAnchor constraintEqualToAnchor:row.topAnchor constant:9],
+        [b.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [b.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+        [b.leadingAnchor constraintGreaterThanOrEqualToAnchor:l.trailingAnchor constant:8],
+    ]];
+    if (sub.length) {
+        UILabel *sl = RowLabel(sub, 11, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+        sl.translatesAutoresizingMaskIntoConstraints = NO;
+        [row addSubview:sl];
+        [cs addObjectsFromArray:@[
+            [sl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [sl.topAnchor constraintEqualToAnchor:l.bottomAnchor constant:1],
+            [sl.trailingAnchor constraintLessThanOrEqualToAnchor:b.leadingAnchor constant:-8],
+            [row.heightAnchor constraintEqualToConstant:56],
+        ]];
+    } else {
+        [cs addObject:[row.heightAnchor constraintEqualToConstant:44]];
+    }
+    [NSLayoutConstraint activateConstraints:cs];
+    return row;
+}
+
+- (void)setPick:(NSInteger)tag value:(NSString *)v {
+    UIButton *b = _lookBtns[@(tag)];
+    if (!b) return;
+    [b setTitle:(v.length ? v : @"—") forState:UIControlStateNormal];
+}
+
+- (void)refreshLookRows {
+    LookLoad();
+    NSArray *mem = @[@"关闭", @"超级玩家", @"SVIP", @"年费 SVIP"];
+    NSInteger mi = gLookMember;
+    if (mi < 0 || mi > 3) mi = 0;
+    [self setPick:2000 value:mem[(NSUInteger)mi]];
+    [self setPick:2001 value:(gLookNoble > 0 ? LookNobleTitle(gLookNoble) : @"关闭")];
+    [self setPick:2002 value:[NSString stringWithFormat:@"%ld", (long)gLookNobleValue]];
+    [self setPick:2003 value:[NSString stringWithFormat:@"%ld 天", (long)gLookNobleDays]];
+    [self setPick:2004 value:gLookNobleBottom];
+    [self setPick:2005 value:(gLookMystery ? @"已开启" : @"关闭")];
+    [self setPick:2006 value:[NSString stringWithFormat:@"%ld", (long)gLookMysteryLevel]];
+}
+
+- (void)onLookSwitch:(UISwitch *)sw {
+    LookSetInt(sw.tag == 3000 ? @"ttvc_look_chip" : @"ttvc_look_card", sw.on ? 1 : 0);
+    LookLoad();
+    ApplyLookVisible();
+    TLog(ChLook, @"%@ %@", (sw.tag == 3000 ? @"会员徽章浮层" : @"贵族卡浮层"),
+         sw.on ? @"开" : @"关");
+}
+
+- (void)onLookPick:(UIButton *)b {
+    NSInteger tag = b.tag;
+    __weak typeof(self) ws = self;
+
+    if (tag == 2000) {
+        [self sheetWithTitle:@"会员类型" sub:nil text:nil numeric:NO
+                     choices:@[@"关闭", @"超级玩家", @"SVIP", @"年费 SVIP"]
+                    selected:gLookMember
+                      onSave:^(NSString *t, NSInteger idx) {
+            LookSetInt(@"ttvc_look_member", idx);
+            LookLoad();
+            ApplyLookVisible();
+            TLog(ChLook, @"会员类型 → %@", t);
+            [ws refreshLookRows];
+        }];
+        return;
+    }
+    if (tag == 2001) {
+        NSMutableArray *opts = [NSMutableArray arrayWithObject:@"关闭"];
+        for (int i = 1; i < kLookNobleTitleCount; i++) [opts addObject:kLookNobleTitles[i]];
+        [self sheetWithTitle:@"贵族称号" sub:nil text:nil numeric:NO
+                     choices:opts selected:gLookNoble
+                      onSave:^(NSString *t, NSInteger idx) {
+            LookSetInt(@"ttvc_look_noble", idx);
+            LookLoad();
+            ApplyLookVisible();
+            TLog(ChLook, @"贵族称号 → %@", t);
+            [ws refreshLookRows];
+        }];
+        return;
+    }
+    if (tag == 2002 || tag == 2003) {
+        BOOL isVal = (tag == 2002);
+        [self sheetWithTitle:(isVal ? @"当前贵族值" : @"剩余天数")
+                         sub:@"只改本机显示"
+                        text:[NSString stringWithFormat:@"%ld", (long)(isVal ? gLookNobleValue : gLookNobleDays)]
+                     numeric:YES choices:nil selected:0
+                      onSave:^(NSString *t, NSInteger idx) {
+            NSInteger v = (NSInteger)[t integerValue];
+            LookSetInt(isVal ? @"ttvc_look_noble_value" : @"ttvc_look_noble_days", v);
+            LookLoad();
+            ApplyLookVisible();
+            TLog(ChLook, @"%@ → %ld", (isVal ? @"贵族值" : @"剩余天数"), (long)v);
+            [ws refreshLookRows];
+        }];
+        return;
+    }
+    if (tag == 2004) {
+        [self sheetWithTitle:@"贵族卡底部文案"
+                         sub:@"界面里「暂未成为贵族」会替换成这句"
+                        text:gLookNobleBottom
+                     numeric:NO choices:nil selected:0
+                      onSave:^(NSString *t, NSInteger idx) {
+            NSString *v = [t stringByTrimmingCharactersInSet:
+                           [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            LookSetStr(@"ttvc_look_noble_bottom", v.length ? v : @"已成为贵族");
+            LookLoad();
+            ApplyLookVisible();
+            [ws refreshLookRows];
+        }];
+        return;
+    }
+    if (tag == 2005) {
+        [self sheetWithTitle:@"神秘人身份" sub:@"开通状态本地显示" text:nil numeric:NO
+                     choices:@[@"关闭", @"已开启"] selected:(gLookMystery ? 1 : 0)
+                      onSave:^(NSString *t, NSInteger idx) {
+            LookSetInt(@"ttvc_look_mystery", idx == 1 ? 1 : 0);
+            LookLoad();
+            ApplyLookVisible();
+            TLog(ChLook, @"神秘人 → %@", t);
+            [ws refreshLookRows];
+        }];
+        return;
+    }
+    if (tag == 2006) {
+        [self sheetWithTitle:@"神秘人等级" sub:@"身份卡上的等级数字"
+                        text:[NSString stringWithFormat:@"%ld", (long)gLookMysteryLevel]
+                     numeric:YES choices:nil selected:0
+                      onSave:^(NSString *t, NSInteger idx) {
+            NSInteger v = (NSInteger)[t integerValue];
+            if (v <= 0) v = 1;
+            LookSetInt(@"ttvc_look_mystery_level", v);
+            LookLoad();
+            [ws refreshLookRows];
+        }];
+        return;
+    }
+}
+
+- (UIView *)buildLookPage {
+    UIScrollView *sv = [UIScrollView new];
+    sv.alwaysBounceVertical = YES;
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIView *memCard = Card(@"会员标识（本地）", @[
+        [self pickRow:2000 title:@"会员类型" sub:@"关闭 / 超级玩家 / SVIP / 年费 SVIP"],
+        SwitchRow(@"显示徽章浮层", @"屏幕左上角常驻显示所选标识", gLookChip, 3000,
+                  self, @selector(onLookSwitch:)),
+    ]);
+
+    UIView *nobleCard = Card(@"贵族特权（本地）", @[
+        [self pickRow:2001 title:@"贵族称号" sub:@"少爵 / 男爵 … 国王，选后显示该称号徽章"],
+        [self pickRow:2002 title:@"当前贵族值" sub:@"贵族界面底部数字"],
+        [self pickRow:2003 title:@"剩余天数" sub:@"贵族界面剩余时间"],
+        [self pickRow:2004 title:@"底部文案" sub:@"「暂未成为贵族」会替换成这句"],
+        SwitchRow(@"显示贵族卡", @"左上角显示称号 / 贵族值 / 剩余 / 状态", gLookCard, 3001,
+                  self, @selector(onLookSwitch:)),
+    ]);
+
+    UIView *mysCard = Card(@"神秘人特权（本地）", @[
+        [self pickRow:2005 title:@"神秘人身份" sub:@"开通状态本地显示"],
+        [self pickRow:2006 title:@"神秘人等级" sub:@"身份卡上的等级数字"],
+    ]);
+
+    UILabel *note = RowLabel(@"这里的图标和状态都是本机画的：别人看不到，也不会真的开通任何权益。"
+                             @"发消息、进房、送礼等操作仍然由服务器按真实身份校验。",
+                             11.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
+    note.numberOfLines = 0;
+    UIView *noteCard = Card(@"说明", @[note]);
+
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:
+        @[memCard, nobleCard, mysCard, noteCard]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 14;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [sv addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:sv.topAnchor constant:12],
+        [stack.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:sv.trailingAnchor constant:-16],
+        [stack.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-24],
+        [stack.widthAnchor constraintEqualToAnchor:sv.widthAnchor constant:-32],
+    ]];
+    return sv;
 }
 
 #pragma mark 日志页
@@ -2114,9 +2986,10 @@ static void HidePanel(void);
 
 - (void)showLog:(TTLogCh)ch {
     _filter = ch;
-    _seg.selectedSegmentIndex = 2;
+    _seg.selectedSegmentIndex = 3;
     _pageFunc.hidden = YES;
     _pageFake.hidden = YES;
+    _pageLook.hidden = YES;
     _pageLog.hidden = NO;
     [self updateChips];
     [self refreshLogText];
@@ -2126,9 +2999,11 @@ static void HidePanel(void);
     NSInteger i = s.selectedSegmentIndex;
     _pageFunc.hidden = (i != 0);
     _pageFake.hidden = (i != 1);
-    _pageLog.hidden  = (i != 2);
+    _pageLook.hidden = (i != 2);
+    _pageLog.hidden  = (i != 3);
     if (i == 1) [self refreshFakeRows];
-    if (i == 2) [self refreshLogText];
+    if (i == 2) [self refreshLookRows];
+    if (i == 3) [self refreshLogText];
 }
 
 - (void)onChip:(UIButton *)b {
@@ -2322,15 +3197,25 @@ static void HidePanel(void);
 #pragma mark - 面板窗口
 
 static BOOL gPanelOpening;
+static BOOL gPanelClosing;
 
 static void HidePanel(void) {
-    if (!gPanelWin) return;
+    if (!gPanelWin || gPanelClosing) return;
     UIWindow *w = gPanelWin;
-    gPanelWin = nil;
-    w.hidden = YES;
-    w.rootViewController = nil;
-    @try { [KeyWin() makeKeyWindow]; } @catch (NSException *e) {}
-    TLog(ChCore, @"面板已关闭");
+    UIViewController *vc = w.rootViewController;
+    gPanelClosing = YES;
+    [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn
+                     animations:^{
+        vc.view.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        vc.view.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        w.hidden = YES;
+        w.rootViewController = nil;
+        gPanelWin = nil;
+        gPanelClosing = NO;
+        @try { [KeyWin() makeKeyWindow]; } @catch (NSException *e) {}
+        TLog(ChCore, @"面板已关闭（动画收尾）");
+    }];
 }
 
 static void ShowPanel(void) {
@@ -2350,8 +3235,18 @@ static void ShowPanel(void) {
         TTSPanelVC *vc = [TTSPanelVC new];
         w.rootViewController = vc;
         gPanelWin = w;
+        // 打开动画：从 0.94 缩放淡入，避免「啪一下直接出现」
+        vc.view.alpha = 0.0;
+        vc.view.transform = CGAffineTransformMakeScale(0.94, 0.94);
         w.hidden = NO;
         [w makeKeyAndVisible];
+        [UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.86
+              initialSpringVelocity:0.5 options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            vc.view.alpha = 1.0;
+            vc.view.transform = CGAffineTransformIdentity;
+        } completion:nil];
+        gPanelClosing = NO;
         TLog(ChCore, @"面板已打开（独立窗口 · level=%.0f）", w.windowLevel);
     } @catch (NSException *e) {
         TLog(ChCore, @"面板打开异常 %@", e.reason);
@@ -2418,7 +3313,7 @@ static void ShowPanel(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 15;
+static const NSInteger kBuildNo = 16;
 
 __attribute__((constructor)) static void TTVInit(void) {
     @autoreleasepool {
@@ -2426,6 +3321,7 @@ __attribute__((constructor)) static void TTVInit(void) {
         InstallCrashCatcher();
         FeatLoad();
         FakeInitDefaults();
+        LookLoad();
 
         NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
         NSInteger build = [u integerForKey:@"ttvc_build"];
@@ -2480,6 +3376,7 @@ __attribute__((constructor)) static void TTVInit(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 @try { ApplyStatVisible(); } @catch (NSException *e) {}
+                @try { ApplyLookVisible(); } @catch (NSException *e) {}
             });
         }];
 
@@ -2488,6 +3385,7 @@ __attribute__((constructor)) static void TTVInit(void) {
                         object:nil queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
             @try { [[TTSPanelHook shared] attach]; } @catch (NSException *e) {}
+            @try { ApplyLookVisible(); } @catch (NSException *e) {}
         }];
     }
 }
