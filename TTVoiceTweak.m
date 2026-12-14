@@ -819,6 +819,8 @@ static NSInteger LookMemberLv(void);
 static NSString *FmtNum(NSInteger v);
 static NSInteger WalletCoins(void);
 static NSInteger WalletDiamond(void);
+static NSString *gFakeID;            // v26：真实定义在外观模块（TT号伪装在此处先用）
+static BOOL gLookSelfCtx;            // v26：仅自己可见上下文（真实定义在外观模块）
 
 static BOOL OwnMethod(Class c, SEL sel, Method *out) {
     if (!c || !sel) return NO;
