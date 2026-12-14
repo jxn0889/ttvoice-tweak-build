@@ -3325,6 +3325,19 @@ static void TTVGlassDiag(void) {
                 TLog(ChGlass, @"    系统底色：bar自体%@ · 已隐藏背景层=%lu（关开关原样还原）",
                      (v.backgroundColor && CGColorGetAlpha(v.backgroundColor.CGColor) > 0.01) ? @"未置透明" : @"已透明",
                      (unsigned long)[(NSArray *)bak[@"hidden"] count]);
+                // v30：逐个列出底栏子视图（类名/tag/是否隐藏/底色），白底到底是谁画的，一眼可查
+                NSMutableString *kids = [NSMutableString string];
+                NSUInteger ki = 0;
+                for (UIView *sb in v.subviews) {
+                    if (ki >= 6) { [kids appendString:@" …"]; break; }
+                    UIColor *bc = sb.backgroundColor;
+                    [kids appendFormat:@"[%lu]%@ tag=%ld %@ bgA=%.2f ",
+                     (unsigned long)ki, NSStringFromClass([sb class]), (long)sb.tag,
+                     sb.hidden ? @"隐藏" : @"显示",
+                     bc ? CGColorGetAlpha(bc.CGColor) : 0.0];
+                    ki++;
+                }
+                if (kids.length) TLog(ChGlass, @"    子视图：%@", kids);
             }
             [stack addObjectsFromArray:v.subviews];
         }
