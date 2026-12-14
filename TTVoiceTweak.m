@@ -166,6 +166,14 @@ static void TLog(TTLogCh ch, NSString *fmt, ...) {
     if (gHit[ch] <= 500) NSLog(@"[TTV/%@] %@", ChName(ch), line);
 }
 
+// v29：清空单个通道的缓冲（诊断前调用，保证诊断行排在最前、不被刷屏淹没）
+static void ChClear(TTLogCh ch) {
+    TLogLockInit();
+    @synchronized (gLock) {
+        if (gLogs[ch]) [gLogs[ch] removeAllObjects];
+    }
+}
+
 static NSArray *ChLogs(TTLogCh ch) {
     TLogLockInit();
     @synchronized (gLock) {
@@ -2923,59 +2931,132 @@ static UIVisualEffect *TTVTabGlassEffect(void) {
     return eff;
 }
 
-// 判断一个视图是否「看起来像底栏」：UITabBar 子类，或类名含 tabbar（大小写不敏感）。
-// TT 的自定义底栏可能是纯 UIView，不能只靠 isKindOfClass:[UITabBar class]。
+// v29 修复：只认「底栏本身」，绝不碰它的子视图。
+// v28 用「类名含 tabbar」模糊匹配，把 UITabBarButton / UITabBarSwappableImageView /
+// UITabBarButtonLabel（图标和文字）全当成底栏，往里塞玻璃 → 底栏整条发白。
+// 真正底栏是 UITabBar 子类（TTTabbar 亦是其子类）；额外只按「精确类名」兜底。
 static BOOL TTVIsTabBarLike(UIView *v) {
     if (!v) return NO;
     if ([v isKindOfClass:[UITabBar class]]) return YES;
-    NSString *cn = NSStringFromClass([v class]);
-    return [cn rangeOfString:@"tabbar" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    const char *cn = object_getClassName(v);
+    static const char *exact[] = {"_TtC13HomeComponent8TTTabbar", "TTTabbar"};
+    for (int i = 0; i < 2; i++) if (cn && strcmp(cn, exact[i]) == 0) return YES;
+    return NO;
 }
 
-// 保证 bar 上有且仅有一层玻璃，且永远压在图标之下。返回是否做了改动。
+// v29：清理 v28 误插进图标/文字子视图里的残留玻璃层（升级用户第一次启动时）。
+static NSInteger gStrayCleaned = 0;
+static void TTVClearStrayGlassInTree(UIView *v) {
+    if (!v) return;
+    NSArray *subs = [v.subviews copy];
+    BOOL hostIsBar = TTVIsTabBarLike(v);
+    for (UIView *s in subs) {
+        if (s.tag == kTTVTabGlassTag && !hostIsBar) {
+            [s removeFromSuperview];
+            objc_setAssociatedObject(v, &kTTVTabGlassMark, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            gStrayCleaned++;
+            if (gStrayCleaned <= 6)
+                TLog(ChGlass, @"清理 v28 误插玻璃：宿主=%@", NSStringFromClass([v class]));
+        }
+    }
+    for (UIView *s in subs) TTVClearStrayGlassInTree(s);
+}
+
+// v29：悬浮玻璃几何。iOS 26 原生悬浮 Tab 栏是「圆角玻璃岛」浮在内容之上，四周留边、下方露出内容。
+// 这里把玻璃做成内缩圆角卡片：左右各缩 8，底部缩到 bar 内容高度内（避开 home indicator 安全区），
+// 顶部不顶边，圆角 ~22，配柔和阴影，形成悬浮感；图标/文字仍是系统按钮，压在玻璃之上，位置完全不变。
+static CGRect TTVGlassFloatRect(UIView *bar) {
+    CGRect b = bar.bounds;
+    // UITabBar 的 bounds 含底部安全区；真正的按钮区高度取内容高度（去掉 safeAreaInsets.bottom）
+    CGFloat safeBottom = 0;
+    if (@available(iOS 11.0, *)) safeBottom = bar.safeAreaInsets.bottom;
+    CGFloat contentH = b.size.height - safeBottom;
+    if (contentH < 40) contentH = b.size.height;   // 拿不到安全区时退化为整条
+    CGFloat side = 8;                              // 左右内缩
+    CGFloat topPad = 3;                            // 顶部留边
+    CGFloat bottomPad = 6;                         // 玻璃岛底部到按钮区底边留边
+    CGFloat h = contentH - topPad - bottomPad;
+    if (h < 34) h = contentH;
+    return CGRectMake(b.origin.x + side, b.origin.y + topPad,
+                      b.size.width - side * 2, h);
+}
+
+// v29：隐藏系统原生不透明背景（UIBarBackground / _UIBarBackground），
+// 否则白色实底会盖住玻璃的通透感 —— 这正是「整条发白」的另一半原因。
+static void TTVHideSystemBarBackground(UIView *bar, BOOL hide) {
+    for (UIView *s in bar.subviews) {
+        const char *cn = object_getClassName(s);
+        if (!cn) continue;
+        if (strstr(cn, "BarBackground") || strstr(cn, "barBackground")) {
+            s.hidden = hide;
+        }
+    }
+}
+
+// 保证 bar 上有且仅有一层悬浮玻璃，且永远压在图标之下。返回是否做了改动。
 static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
     if (!bar) return NO;
     NSString *bn = NSStringFromClass([bar class]);
     if (!FeatOn(FeatTabGlass)) {
-        // 开关关闭：移除已有玻璃层
         UIView *old = objc_getAssociatedObject(bar, &kTTVTabGlassMark);
         if (old) {
             [old removeFromSuperview];
             objc_setAssociatedObject(bar, &kTTVTabGlassMark, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             TLog(ChGlass, @"开关关闭：移除 %@ 上的玻璃层", bn);
         }
+        TTVHideSystemBarBackground(bar, NO);   // 还原系统背景
         return NO;
     }
+    TTVHideSystemBarBackground(bar, YES);      // 关键：不让白底盖住玻璃
     UIView *glass = objc_getAssociatedObject(bar, &kTTVTabGlassMark);
     BOOL isViz = [glass isKindOfClass:[UIVisualEffectView class]] && glass.tag == kTTVTabGlassTag;
     if (!isViz) {
+        // 外层容器承载圆角裁剪 + 阴影；内层 UIVisualEffectView 做玻璃材质
+        UIView *box = [[UIView alloc] initWithFrame:TTVGlassFloatRect(bar)];
+        box.backgroundColor = [UIColor clearColor];
+        box.userInteractionEnabled = NO;
+        box.tag = kTTVTabGlassTag;
+        box.layer.cornerRadius = 22;
+        box.layer.cornerCurve = kCACornerCurveContinuous;
+        box.layer.masksToBounds = YES;
+        box.layer.shadowColor = [UIColor blackColor].CGColor;
+        box.layer.shadowOpacity = 0.16;
+        box.layer.shadowRadius = 10;
+        box.layer.shadowOffset = CGSizeMake(0, 3);
+        box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:box.bounds cornerRadius:22].CGPath;
+
         UIVisualEffect *eff = TTVTabGlassEffect();
-        UIVisualEffectView *v = [[UIVisualEffectView alloc] initWithEffect:eff];
-        v.frame = bar.bounds;
-        v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        v.userInteractionEnabled = NO;
-        v.tag = kTTVTabGlassTag;
-        objc_setAssociatedObject(bar, &kTTVTabGlassMark, v, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        glass = v;
-        // 插在 index 1：系统背景(UIBarBackground, index 0)之上、图标按钮之下。
-        // 图标是系统 UITabBarButton / TTTabbar.centerButton，位于玻璃层之上，外观与点击都不受影响。
+        UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:eff];
+        ev.frame = box.bounds;
+        ev.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        ev.userInteractionEnabled = NO;
+        [box addSubview:ev];
+
+        objc_setAssociatedObject(bar, &kTTVTabGlassMark, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        glass = box;
         NSUInteger at = bar.subviews.count > 0 ? 1 : 0;
         [bar insertSubview:glass atIndex:at];
-        TLog(ChGlass, @"已插入玻璃：bar=%@ frame=%@ subviews=%lu 插入位=%lu（原生玻璃=%@）",
-             bn, NSStringFromCGRect(bar.bounds), (unsigned long)bar.subviews.count,
-             (unsigned long)at, TTVHasNativeGlass() ? @"是" : @"否-磨砂");
-    } else {
-        // 被官方外观刷新顶到前面了 → 压回图标层之下
-        NSUInteger at = bar.subviews.count > 0 ? 1 : 0;
-        NSUInteger cur = [bar.subviews indexOfObject:glass];
-        if (cur != at) {
-            [bar insertSubview:glass atIndex:at];
-            TLog(ChGlass, @"层级校正：%@ 玻璃位 %lu→%lu（subviews=%lu）",
-                 bn, (unsigned long)cur, (unsigned long)at, (unsigned long)bar.subviews.count);
+        TLog(ChGlass, @"已插入悬浮玻璃：bar=%@ 玻璃frame=%@ bar=%@ 位=%lu 原生玻璃=%@",
+             bn, NSStringFromCGRect(glass.frame), NSStringFromCGRect(bar.bounds),
+             (unsigned long)at, TTVHasNativeGlass() ? @"是" : @"否-磨砂降级");
+    }
+    // 层级：保持在 index 1（系统背景之上、图标按钮之下）。用稳定标记抑制刷屏日志。
+    NSUInteger at = bar.subviews.count > 0 ? 1 : 0;
+    NSUInteger cur = [bar.subviews indexOfObject:glass];
+    if (cur != at && cur != NSNotFound) {
+        [bar insertSubview:glass atIndex:at];
+        static NSInteger fixLog = 0;
+        if (fixLog++ < 5) TLog(ChGlass, @"层级归位：%@ 位 %lu→%lu", bn, (unsigned long)cur, (unsigned long)at);
+    }
+    // 帧校正（幂等：真变了才改，避免 layout 递归）—— 悬浮矩形 + 阴影路径
+    CGRect gf = TTVGlassFloatRect(bar);
+    if (!CGRectEqualToRect(glass.frame, gf)) {
+        glass.frame = gf;
+        glass.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:glass.bounds cornerRadius:22].CGPath;
+        for (UIView *sub in glass.subviews) {
+            if ([sub isKindOfClass:[UIVisualEffectView class]]) sub.frame = glass.bounds;
         }
     }
-    // 帧与交互每次校正（幂等：只有真变了才改，避免 layout 递归）
-    if (!CGRectEqualToRect(glass.frame, bar.bounds)) glass.frame = bar.bounds;
     if (glass.userInteractionEnabled) glass.userInteractionEnabled = NO;
     return YES;
 }
@@ -3000,6 +3081,7 @@ static void TTVApplyTabGlassNow(void) {
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
         if (!w || w.hidden) continue;
         wins++;
+        if (gStrayCleaned < 20) TTVClearStrayGlassInTree(w);  // 清 v28 误插残留
         TTVApplyGlassInViewTree(w, &bars);
     }
     // 只在命中数变化时打日志（初值 -1 → 首次必打）；命中 0 = 没找到底栏 = 「没生效」典型症状
@@ -3108,6 +3190,8 @@ static void TTVGlassDiag(void) {
     if (barIdx == 0) TLog(ChGlass, @"[注意] 没找到任何底栏视图 → 这就是没生效的原因：类名不匹配或底栏还没加载");
     else if (!gFeatHook[FeatTabGlass]) TLog(ChGlass, @"[注意] 找到底栏但 hook=0 → layoutSubviews 没接管，只能靠周期扫描");
     else TLog(ChGlass, @"结论：底栏存在且 hook 已装；若仍看不到玻璃，检查上面玻璃层状态/位置/效果类型");
+    TLog(ChGlass, @"版本=v29 · 已清理v28误插=%ld · 悬浮圆角=22 · 系统白底应隐藏 · 原生玻璃=%@",
+         (long)gStrayCleaned, TTVHasNativeGlass() ? @"有" : @"无(磨砂降级,非真液态)");
     TLog(ChGlass, @"========== Tab玻璃诊断 结束 ==========");
 }
 
@@ -3234,7 +3318,7 @@ static NSString *StatusSection(void) {
 
 static NSString *FullReport(void) {
     NSMutableString *s = [NSMutableString string];
-    [s appendString:@"TT 增强 v17 · 多功能版\n"];
+    [s appendFormat:@"TT 增强 v%ld · 多功能版\n", (long)kBuildNo];
     [s appendFormat:@"宿主 %@ %@(%@)\n", [[NSBundle mainBundle] bundleIdentifier],
         gRealShort, gRealBuild];
     [s appendString:StatusSection()];
@@ -3249,7 +3333,8 @@ static NSString *FullReport(void) {
         TTLogCh ch = kFeat[i].ch;
         if (seen[ch]) continue;
         seen[ch] = YES;
-        [s appendString:ChReport(ch, 12)];
+        // v29：玻璃通道取全部缓冲（诊断行），其余仍取 12 条即可
+        [s appendString:ChReport(ch, ch == ChGlass ? ChCap(ch) : 12)];
     }
     [s appendString:@"【怎么看】\n"];
     [s appendString:@"  · 安装段：某功能没装上是类名/方法名对不上，看「跳过」数\n"];
@@ -3495,7 +3580,8 @@ static void      GuestKickAll(void);
     header.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:header];
 
-    UILabel *title = RowLabel(@"TT 增强 v21", 17, UIFontWeightSemibold, [UIColor labelColor]);
+    UILabel *title = RowLabel([NSString stringWithFormat:@"TT 增强 v%ld", (long)kBuildNo],
+                              17, UIFontWeightSemibold, [UIColor labelColor]);
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [header addSubview:title];
 
@@ -4292,6 +4378,19 @@ static void      GuestKickAll(void);
     _chipBar = [UIScrollView new];
     _chipBar.showsHorizontalScrollIndicator = NO;
     _chipBar.translatesAutoresizingMaskIntoConstraints = NO;
+    // v29：日志页顶部「复制本页」按钮 —— 一键把当前通道全部日志写入剪贴板
+    UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [copyBtn setTitle:@"复制本页日志" forState:UIControlStateNormal];
+    copyBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [copyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    copyBtn.backgroundColor = BrandBlue();
+    copyBtn.layer.cornerRadius = 12;
+    copyBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    copyBtn.contentEdgeInsets = UIEdgeInsetsMake(4, 12, 4, 12);
+    copyBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [copyBtn addTarget:self action:@selector(onCopyChannel) forControlEvents:UIControlEventTouchUpInside];
+    [v addSubview:copyBtn];
+
     [v addSubview:_chipBar];
 
     UIStackView *row = [UIStackView new];
@@ -4328,7 +4427,11 @@ static void      GuestKickAll(void);
     [v addSubview:_tv];
 
     [NSLayoutConstraint activateConstraints:@[
-        [_chipBar.topAnchor constraintEqualToAnchor:v.topAnchor constant:4],
+        [copyBtn.topAnchor constraintEqualToAnchor:v.topAnchor constant:2],
+        [copyBtn.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-16],
+        [copyBtn.heightAnchor constraintEqualToConstant:28],
+
+        [_chipBar.topAnchor constraintEqualToAnchor:copyBtn.bottomAnchor constant:6],
         [_chipBar.leadingAnchor constraintEqualToAnchor:v.leadingAnchor constant:16],
         [_chipBar.trailingAnchor constraintEqualToAnchor:v.trailingAnchor constant:-16],
         [_chipBar.heightAnchor constraintEqualToConstant:32],
@@ -4391,6 +4494,24 @@ static void      GuestKickAll(void);
 - (void)onChip:(UIButton *)b {
     _filter = (TTLogCh)b.tag;
     [self updateChips];
+    [self refreshLogText];
+}
+
+// v29：一键复制当前通道全部日志（含时间戳），绕开 UITextView 长按选择失败的问题
+- (void)onCopyChannel {
+    NSArray *lines = (_filter == ChCrash) ? @[] : ChLogs(_filter);
+    NSMutableString *txt = [NSMutableString stringWithFormat:@"【%@ · v%ld】累计 %lu 条\n",
+                            ChName(_filter), (long)kBuildNo, (unsigned long)gHit[_filter]];
+    if (_filter == ChCrash) {
+        [txt appendString:CrashSection()];
+    } else if (!lines.count) {
+        [txt appendString:@"  (还没有日志)\n"];
+    } else {
+        for (NSString *ln in lines) [txt appendFormat:@"  %@\n", ln];
+    }
+    [UIPasteboard generalPasteboard].string = txt;
+    TLog(ChCore, @"已复制「%@」通道 %lu 条日志", ChName(_filter), (unsigned long)lines.count);
+    // 复制到剪贴板后用按钮短暂反馈
     [self refreshLogText];
 }
 
@@ -4544,8 +4665,13 @@ static void      GuestKickAll(void);
 }
 
 - (void)onGlassDiag {
+    ChClear(ChGlass);              // 先清掉刷屏的层级校正，诊断行排最前
     TTVGlassDiag();
-    TLog(ChGlass, @"诊断已写入日志，可在「日志 → Tab玻璃」查看/复制");
+    // 直接把诊断写进剪贴板——用户不用再手动选中复制
+    NSArray *lines = ChLogs(ChGlass);
+    NSMutableString *txt = [NSMutableString stringWithFormat:@"【Tab玻璃诊断 · v%ld】\n", (long)kBuildNo];
+    for (NSString *ln in lines) [txt appendFormat:@"%@\n", ln];
+    [UIPasteboard generalPasteboard].string = txt;
     [self showLog:ChGlass];
 }
 
@@ -7170,7 +7296,7 @@ static void WalletMysteryOff(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 28;
+static const NSInteger kBuildNo = 29;
 
 
 #pragma mark - v20 主页数字直写 / 侧边栏入口
