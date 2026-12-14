@@ -2902,34 +2902,73 @@ static NSString *TTVIOSVer(void) {
     return @"?";
 }
 
+// v30：实际用的是哪种玻璃（诊断用，避免重复探测日志）
+static NSString *gTTVGlassHow = @"未创建";
+
 // 运行时创建玻璃效果对象。用 NSClassFromString / objc_msgSend，避免编译期依赖 iOS 26 SDK。
+// v30：按「+effectWithStyle: → -initWithStyle: → -init」依次探测，并用 KVC 兜底 style。
+// 之前只试 -initWithStyle:/init，日志显示 initWithStyle: 不可用、裸 init 得到的对象没有样式，
+// 渲染出来等同无效果 —— 这也是「看着还是官方白底」的原因之一。
 static UIVisualEffect *TTVTabGlassEffect(void) {
     UIVisualEffect *eff = nil;
-    NSString *how = @"磨砂降级";
     Class G = NSClassFromString(@"UIGlassEffect");
     TLog(ChGlass, @"创建玻璃：iOS %@ · UIGlassEffect 类 %@", TTVIOSVer(), G ? @"存在" : @"不存在(将降级)");
     if (G) {
         @try {
-            // UIGlassEffect 有 -initWithStyle:（UIGlassEffectStyle，0 = .regular）与 -init
-            SEL isel = sel_registerName("initWithStyle:");
-            BOOL hasStyle = class_getInstanceMethod(G, isel) != NULL;
-            TLog(ChGlass, @"  UIGlassEffect -initWithStyle: %@", hasStyle ? @"有" : @"无(用 init)");
-            if (hasStyle) {
-                eff = ((id (*)(id, SEL, NSInteger))objc_msgSend)([G alloc], isel, 0);
+            // ① 官方工厂方法 +effectWithStyle:（UIGlassEffectStyleRegular = 0）
+            SEL fsel = sel_registerName("effectWithStyle:");
+            if (class_getClassMethod(G, fsel)) {
+                eff = ((id (*)(id, SEL, NSInteger))objc_msgSend)((id)G, fsel, 0);
+                if (eff) gTTVGlassHow = @"原生玻璃(effectWithStyle:0)";
+                TLog(ChGlass, @"  +effectWithStyle: 可用 → %@", eff ? @"成功" : @"返回nil");
+            } else {
+                TLog(ChGlass, @"  +effectWithStyle: 不可用");
             }
-            if (!eff) eff = ((id (*)(id, SEL))objc_msgSend)([G alloc], @selector(init));
-            if (eff) how = hasStyle ? @"原生玻璃(style=0)" : @"原生玻璃(init)";
+            // ② 指定初始化器 -initWithStyle:
+            if (!eff) {
+                SEL isel = sel_registerName("initWithStyle:");
+                if (class_getInstanceMethod(G, isel)) {
+                    eff = ((id (*)(id, SEL, NSInteger))objc_msgSend)([G alloc], isel, 0);
+                    if (eff) gTTVGlassHow = @"原生玻璃(initWithStyle:0)";
+                }
+            }
+            // ③ 裸 init，再用 KVC 补 style（部分系统只暴露属性、不暴露 initWithStyle:）
+            if (!eff) {
+                eff = ((id (*)(id, SEL))objc_msgSend)([G alloc], @selector(init));
+                if (eff) gTTVGlassHow = @"原生玻璃(init+KVC)";
+            }
+            if (eff) {
+                for (NSString *k in @[@"style", @"glassStyle"]) {
+                    @try { [eff setValue:@(0) forKey:k]; } @catch (NSException *e) {}
+                }
+                @try { [eff setValue:@(NO) forKey:@"interactive"]; } @catch (NSException *e) {}
+            }
         } @catch (NSException *e) {
             TLog(ChGlass, @"UIGlassEffect 创建异常，降级磨砂：%@", e.reason);
             eff = nil;
         }
     }
     if (!eff) {
-        // iOS 26 以下 / 创建失败：磨砂液态玻璃近似（min deployment 13.0，公开枚举直接用）
+        // iOS 26 以下 / 创建失败：磨砂近似（min deployment 13.0，公开枚举直接用）
         eff = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+        gTTVGlassHow = @"磨砂降级(非真液态)";
     }
-    TLog(ChGlass, @"  最终效果：%@（%@）", how, NSStringFromClass([eff class]));
+    TLog(ChGlass, @"  最终效果：%@（%@）", gTTVGlassHow, NSStringFromClass([eff class]));
     return eff;
+}
+
+// v30：判断某视图内部是否「装了可点的按钮」——用于避免把按钮容器当系统白底隐藏掉。
+// 只看 UIControl / 类名含 Button，不把 UIImageView（背景图）算进去，
+// 否则 _UIBarBackground 里的背景图会让我们不敢隐藏，白底又留下来了。
+static BOOL TTVHasControlInside(UIView *v, int depth) {
+    if (!v || depth > 4) return NO;
+    for (UIView *s in v.subviews) {
+        if ([s isKindOfClass:[UIControl class]]) return YES;
+        const char *cn = object_getClassName(s);
+        if (cn && strstr(cn, "Button")) return YES;
+        if (TTVHasControlInside(s, depth + 1)) return YES;
+    }
+    return NO;
 }
 
 // v29 修复：只认「底栏本身」，绝不碰它的子视图。
@@ -2982,19 +3021,52 @@ static CGRect TTVGlassFloatRect(UIView *bar) {
                       b.size.width - side * 2, h);
 }
 
-// v29：隐藏系统原生不透明背景（UIBarBackground / _UIBarBackground），
-// 否则白色实底会盖住玻璃的通透感 —— 这正是「整条发白」的另一半原因。
+static char kTTVBarBakKey;   // v30：记录被我们改过的系统背景，关开关时原样还原
+
+// v30：真正把系统白色实底让出来，玻璃才有东西可透。
+// 之前只按类名 strstr("BarBackground") 找，TT 的底栏是自定义 UITabBar，
+// 白底往往是普通 UIView 或 bar 自身 backgroundColor，所以一层都没隐藏掉 —— 玻璃底下是纯白，看着就是白条。
+// 规则：① bar 自身底色置透明；② 类名含 Background 的子视图隐藏；
+// ③ 不透明子视图只有在「内部没有按钮/文字/图片」时才隐藏，绝不连图标一起干掉。
 static void TTVHideSystemBarBackground(UIView *bar, BOOL hide) {
-    for (UIView *s in bar.subviews) {
+    if (!bar) return;
+    if (!hide) {
+        NSDictionary *bak = objc_getAssociatedObject(bar, &kTTVBarBakKey);
+        if (!bak) return;
+        for (UIView *v in bak[@"hidden"]) v.hidden = NO;
+        UIColor *c = bak[@"color"];
+        if (c) bar.backgroundColor = c;
+        objc_setAssociatedObject(bar, &kTTVBarBakKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        TLog(ChGlass, @"还原系统底色：%@（恢复 %lu 层）", NSStringFromClass([bar class]),
+             (unsigned long)[(NSArray *)bak[@"hidden"] count]);
+        return;
+    }
+    if (objc_getAssociatedObject(bar, &kTTVBarBakKey)) return;   // 已处理过，不重复
+    NSMutableDictionary *bak = [NSMutableDictionary dictionary];
+    NSMutableArray *hid = [NSMutableArray array];
+    if (bar.backgroundColor && CGColorGetAlpha(bar.backgroundColor.CGColor) > 0.01) {
+        bak[@"color"] = bar.backgroundColor;
+        bar.backgroundColor = [UIColor clearColor];
+    }
+    for (UIView *s in [bar.subviews copy]) {
+        if (!s || s.hidden) continue;
+        if (s.tag >= kTTVTabGlassTag && s.tag <= kTTVTabGlassTag + 3) continue;   // 别动自己的岛
         const char *cn = object_getClassName(s);
-        if (!cn) continue;
-        if (strstr(cn, "BarBackground") || strstr(cn, "barBackground")) {
-            s.hidden = hide;
+        BOOL named = cn && (strstr(cn, "BarBackground") || strstr(cn, "barBackground"));
+        BOOL opaque = s.backgroundColor && CGColorGetAlpha(s.backgroundColor.CGColor) > 0.5;
+        if (TTVHasControlInside(s, 0)) continue;          // 里面有按钮 → 绝不能隐藏
+        if (named || opaque) {
+            s.hidden = YES;
+            [hid addObject:s];
         }
     }
+    bak[@"hidden"] = hid;
+    objc_setAssociatedObject(bar, &kTTVBarBakKey, bak, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    TLog(ChGlass, @"隐藏系统底色：%@ 隐藏 %lu 层（类名含Background 或 不透明且无按钮）",
+         NSStringFromClass([bar class]), (unsigned long)hid.count);
 }
 
-// 保证 bar 上有且仅有一层悬浮玻璃，且永远压在图标之下。返回是否做了改动。
+// 保证 bar 上有且仅有一个玻璃岛，且永远压在图标之下。返回是否做了改动。
 static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
     if (!bar) return NO;
     NSString *bn = NSStringFromClass([bar class]);
@@ -3003,62 +3075,96 @@ static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
         if (old) {
             [old removeFromSuperview];
             objc_setAssociatedObject(bar, &kTTVTabGlassMark, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            TLog(ChGlass, @"开关关闭：移除 %@ 上的玻璃层", bn);
+            TLog(ChGlass, @"开关关闭：移除 %@ 上的玻璃岛", bn);
         }
-        TTVHideSystemBarBackground(bar, NO);   // 还原系统背景
+        TTVHideSystemBarBackground(bar, NO);
         return NO;
     }
-    TTVHideSystemBarBackground(bar, YES);      // 关键：不让白底盖住玻璃
-    UIView *glass = objc_getAssociatedObject(bar, &kTTVTabGlassMark);
-    BOOL isViz = [glass isKindOfClass:[UIVisualEffectView class]] && glass.tag == kTTVTabGlassTag;
-    if (!isViz) {
-        // 外层容器承载圆角裁剪 + 阴影；内层 UIVisualEffectView 做玻璃材质
-        UIView *box = [[UIView alloc] initWithFrame:TTVGlassFloatRect(bar)];
+    TTVHideSystemBarBackground(bar, YES);
+
+    // v30 修复（这是 305 条日志刷屏的根因）：
+    // v29 把玻璃改成了「外层 UIView 容器 + 内层 UIVisualEffectView」，
+    // 但有效性判断还写着 glass 必须自己就是 UIVisualEffectView → 永远判失效 → 每轮布局都重建一次。
+    // 现在只认「标记正确 + 仍挂在 bar 上」，重建只发生在开关切换或底栏换实例时。
+    UIView *box = objc_getAssociatedObject(bar, &kTTVTabGlassMark);
+    BOOL ok = box && box.tag == kTTVTabGlassTag && box.superview == bar;
+    if (!ok) {
+        if (box) [box removeFromSuperview];
+        CGRect rf = TTVGlassFloatRect(bar);
+        box = [[UIView alloc] initWithFrame:rf];
         box.backgroundColor = [UIColor clearColor];
         box.userInteractionEnabled = NO;
         box.tag = kTTVTabGlassTag;
         box.layer.cornerRadius = 22;
         box.layer.cornerCurve = kCACornerCurveContinuous;
-        box.layer.masksToBounds = YES;
+        box.layer.masksToBounds = NO;                    // 阴影要画到岛外
         box.layer.shadowColor = [UIColor blackColor].CGColor;
         box.layer.shadowOpacity = 0.16;
-        box.layer.shadowRadius = 10;
-        box.layer.shadowOffset = CGSizeMake(0, 3);
+        box.layer.shadowRadius = 16;
+        box.layer.shadowOffset = CGSizeMake(0, 6);
         box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:box.bounds cornerRadius:22].CGPath;
 
-        UIVisualEffect *eff = TTVTabGlassEffect();
-        UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:eff];
+        // ① 玻璃材质层（原生 UIGlassEffect / 磨砂降级），自己裁圆角
+        UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:TTVTabGlassEffect()];
         ev.frame = box.bounds;
         ev.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         ev.userInteractionEnabled = NO;
+        ev.tag = kTTVTabGlassTag + 1;
+        ev.layer.cornerRadius = 22;
+        ev.layer.cornerCurve = kCACornerCurveContinuous;
+        ev.layer.masksToBounds = YES;
         [box addSubview:ev];
 
+        // ② 极淡冷灰渐变：白底上纯玻璃看不出形体，加这一层「岛」才有体积感
+        UIView *tint = [[UIView alloc] initWithFrame:box.bounds];
+        tint.userInteractionEnabled = NO;
+        tint.tag = kTTVTabGlassTag + 2;
+        tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        tint.layer.cornerRadius = 22;
+        tint.layer.cornerCurve = kCACornerCurveContinuous;
+        tint.layer.masksToBounds = YES;
+        CAGradientLayer *g = [CAGradientLayer layer];
+        g.frame = tint.bounds;
+        // 冷调淡雾：玻璃在白底上本来几乎没有形体，这一层给出「一块玻璃」的体积与冷色倾向
+        g.colors = @[(id)[UIColor colorWithRed:0.97 green:0.98 blue:1.00 alpha:0.55].CGColor,
+                     (id)[UIColor colorWithRed:0.85 green:0.88 blue:0.95 alpha:0.45].CGColor];
+        g.startPoint = CGPointMake(0.5, 0.0);
+        g.endPoint = CGPointMake(0.5, 1.0);
+        [tint.layer addSublayer:g];
+        [box addSubview:tint];
+
+        // ③ 边缘高光描边：玻璃那圈亮边，是「液态玻璃」最关键的视觉特征
+        UIView *edge = [[UIView alloc] initWithFrame:box.bounds];
+        edge.userInteractionEnabled = NO;
+        edge.backgroundColor = [UIColor clearColor];
+        edge.tag = kTTVTabGlassTag + 3;
+        edge.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        edge.layer.cornerRadius = 22;
+        edge.layer.cornerCurve = kCACornerCurveContinuous;
+        edge.layer.borderWidth = 0.8;
+        edge.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.80].CGColor;
+        edge.layer.masksToBounds = YES;
+        [box addSubview:edge];
+
         objc_setAssociatedObject(bar, &kTTVTabGlassMark, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        glass = box;
-        NSUInteger at = bar.subviews.count > 0 ? 1 : 0;
-        [bar insertSubview:glass atIndex:at];
-        TLog(ChGlass, @"已插入悬浮玻璃：bar=%@ 玻璃frame=%@ bar=%@ 位=%lu 原生玻璃=%@",
-             bn, NSStringFromCGRect(glass.frame), NSStringFromCGRect(bar.bounds),
-             (unsigned long)at, TTVHasNativeGlass() ? @"是" : @"否-磨砂降级");
-    }
-    // 层级：保持在 index 1（系统背景之上、图标按钮之下）。用稳定标记抑制刷屏日志。
-    NSUInteger at = bar.subviews.count > 0 ? 1 : 0;
-    NSUInteger cur = [bar.subviews indexOfObject:glass];
-    if (cur != at && cur != NSNotFound) {
-        [bar insertSubview:glass atIndex:at];
-        static NSInteger fixLog = 0;
-        if (fixLog++ < 5) TLog(ChGlass, @"层级归位：%@ 位 %lu→%lu", bn, (unsigned long)cur, (unsigned long)at);
-    }
-    // 帧校正（幂等：真变了才改，避免 layout 递归）—— 悬浮矩形 + 阴影路径
-    CGRect gf = TTVGlassFloatRect(bar);
-    if (!CGRectEqualToRect(glass.frame, gf)) {
-        glass.frame = gf;
-        glass.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:glass.bounds cornerRadius:22].CGPath;
-        for (UIView *sub in glass.subviews) {
-            if ([sub isKindOfClass:[UIVisualEffectView class]]) sub.frame = glass.bounds;
+        NSUInteger at = bar.subviews.count > 1 ? 1 : bar.subviews.count;
+        [bar insertSubview:box atIndex:at];
+        TLog(ChGlass, @"已装玻璃岛：bar=%@ 岛=%@ bar=%@ 位=%lu 材质=%@",
+             bn, NSStringFromCGRect(rf), NSStringFromCGRect(bar.bounds), (unsigned long)at, gTTVGlassHow);
+    } else {
+        // 层级：保持 index 1（系统背景之上、图标按钮之下）
+        NSUInteger cur = [bar.subviews indexOfObject:box];
+        if (cur != NSNotFound && cur > 1) {
+            [bar insertSubview:box atIndex:1];
         }
     }
-    if (glass.userInteractionEnabled) glass.userInteractionEnabled = NO;
+    // 帧校正：只有真变了才改（避免 layout 递归 / 日志刷屏）
+    CGRect gf = TTVGlassFloatRect(bar);
+    if (!CGRectEqualToRect(box.frame, gf)) {
+        box.frame = gf;
+        box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:box.bounds cornerRadius:22].CGPath;
+    }
+    if (box.userInteractionEnabled) box.userInteractionEnabled = NO;
     return YES;
 }
 
@@ -3077,12 +3183,15 @@ static NSInteger gTTVGlassBarHits = -1;
 static NSInteger gTTVGlassWinCount = 0;
 
 // 开关切换 / 安装后 / ticker 周期调用：扫描所有可见 window 应用玻璃。
+static NSInteger gStrayScanPass = 0;
 static void TTVApplyTabGlassNow(void) {
     NSInteger bars = 0, wins = 0;
+    BOOL doStray = (gStrayScanPass < 3);      // v30：只在启动最初几轮清残留，避免每 1.2 秒全树遍历
+    gStrayScanPass++;
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
         if (!w || w.hidden) continue;
         wins++;
-        if (gStrayCleaned < 20) TTVClearStrayGlassInTree(w);  // 清 v28 误插残留
+        if (doStray) TTVClearStrayGlassInTree(w);  // 清 v28 误插残留
         TTVApplyGlassInViewTree(w, &bars);
     }
     // 只在命中数变化时打日志（初值 -1 → 首次必打）；命中 0 = 没找到底栏 = 「没生效」典型症状
@@ -3154,6 +3263,27 @@ static void TTVGlassDiag(void) {
          (unsigned long)gFeatHook[FeatTabGlass], (unsigned long)gHookOK, (unsigned long)gHookMiss,
          (long)gTTVGlassBarHits, (long)gTTVGlassWinCount);
 
+    // v30：把 UIGlassEffect 真实暴露的方法/属性写进日志，下次升级不用再猜初始化器
+    Class G = NSClassFromString(@"UIGlassEffect");
+    if (G) {
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(G, &n);
+        NSMutableString *sm = [NSMutableString string];
+        for (unsigned i = 0; i < n && i < 16; i++) [sm appendFormat:@"%s ", sel_getName(method_getName(ms[i]))];
+        if (ms) free(ms);
+        unsigned int cn2 = 0;
+        Method *cm = class_copyMethodList(object_getClass(G), &cn2);
+        NSMutableString *sc = [NSMutableString string];
+        for (unsigned i = 0; i < cn2 && i < 10; i++) [sc appendFormat:@"%s ", sel_getName(method_getName(cm[i]))];
+        if (cm) free(cm);
+        TLog(ChGlass, @"UIGlassEffect 实例方法(%u)：%@", n, sm);
+        TLog(ChGlass, @"UIGlassEffect 类方法(%u)：%@", cn2, sc);
+        TLog(ChGlass, @"UIGlassEffect 能力：style=%@ · setInteractive:=%@ · effectWithStyle:=%@",
+             class_getInstanceMethod(G, sel_registerName("style")) ? @"有" : @"无",
+             class_getInstanceMethod(G, sel_registerName("setInteractive:")) ? @"有" : @"无",
+             class_getClassMethod(G, sel_registerName("effectWithStyle:")) ? @"有" : @"无");
+    }
+
     NSUInteger winIdx = 0, barIdx = 0, totalNodes = 0;
     for (UIWindow *w in [UIApplication sharedApplication].windows) {
         winIdx++;
@@ -3182,6 +3312,19 @@ static void TTVGlassDiag(void) {
                      (unsigned long)barIdx, NSStringFromClass([v class]), NSStringFromCGRect(v.frame),
                      [v isKindOfClass:[UITabBar class]] ? @"是" : @"否-自定义",
                      (unsigned long)v.subviews.count, glassState);
+                // v30：岛体三件套（材质 / 渐变 / 高光边）是否齐全 + 系统底色是否让开
+                BOOL hasEv = NO, hasTint = NO, hasEdge = NO;
+                for (UIView *sb in glass.subviews) {
+                    if (sb.tag == kTTVTabGlassTag + 1) hasEv = YES;
+                    if (sb.tag == kTTVTabGlassTag + 2) hasTint = YES;
+                    if (sb.tag == kTTVTabGlassTag + 3) hasEdge = YES;
+                }
+                NSDictionary *bak = objc_getAssociatedObject(v, &kTTVBarBakKey);
+                TLog(ChGlass, @"    岛体：材质层=%@ 渐变=%@ 高光边=%@ 圆角=22 材质来源=%@",
+                     hasEv ? @"有" : @"缺", hasTint ? @"有" : @"缺", hasEdge ? @"有" : @"缺", gTTVGlassHow);
+                TLog(ChGlass, @"    系统底色：bar自体%@ · 已隐藏背景层=%lu（关开关原样还原）",
+                     (v.backgroundColor && CGColorGetAlpha(v.backgroundColor.CGColor) > 0.01) ? @"未置透明" : @"已透明",
+                     (unsigned long)[(NSArray *)bak[@"hidden"] count]);
             }
             [stack addObjectsFromArray:v.subviews];
         }
@@ -3191,8 +3334,9 @@ static void TTVGlassDiag(void) {
     if (barIdx == 0) TLog(ChGlass, @"[注意] 没找到任何底栏视图 → 这就是没生效的原因：类名不匹配或底栏还没加载");
     else if (!gFeatHook[FeatTabGlass]) TLog(ChGlass, @"[注意] 找到底栏但 hook=0 → layoutSubviews 没接管，只能靠周期扫描");
     else TLog(ChGlass, @"结论：底栏存在且 hook 已装；若仍看不到玻璃，检查上面玻璃层状态/位置/效果类型");
-    TLog(ChGlass, @"版本=v29 · 已清理v28误插=%ld · 悬浮圆角=22 · 系统白底应隐藏 · 原生玻璃=%@",
-         (long)gStrayCleaned, TTVHasNativeGlass() ? @"有" : @"无(磨砂降级,非真液态)");
+    TLog(ChGlass, @"版本=v30 · 已清理v28误插=%ld · 悬浮圆角=22 · 系统白底应隐藏 · 材质=%@",
+         (long)gStrayCleaned, gTTVGlassHow);
+    TLog(ChGlass, @"自检三问：①岛体三件套是否都『有』 ②材质是否『磨砂降级』 ③系统底色是否『已透明』");
     TLog(ChGlass, @"========== Tab玻璃诊断 结束 ==========");
 }
 
@@ -7297,7 +7441,7 @@ static void WalletMysteryOff(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 29;
+static const NSInteger kBuildNo = 30;
 
 
 #pragma mark - v20 主页数字直写 / 侧边栏入口
