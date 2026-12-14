@@ -1041,9 +1041,25 @@ static void InstallFakeHooks(void) {
         }
         InstallFakeStr(u, "nickName",       @"ttvc_fake_nick",   FeatProfileFake);
         InstallFakeStr(u, "signature",      @"ttvc_fake_sign",   FeatProfileFake);
-        // TT号 / ID：account 是唯一账号，displayAccount 是主页展示用的那个
-        InstallFakeStr(u, "account",        @"ttvc_fake_id",     FeatProfileFake);
-        InstallFakeStr(u, "displayAccount", @"ttvc_fake_id",     FeatProfileFake);
+        // TT号 / ID：v26 用专用 hook —— 我的页 user model 常读不到 uid，
+        // 走 InstallFakeStr 的 TTModelIsSelf 会被挡掉；这里只认 gLookSelfCtx（仅自己可见）。
+        for (NSString *snObj in @[@"account", @"displayAccount"]) {
+            const char *sn = [snObj UTF8String];
+            SEL sel = sel_registerName(sn);
+            Method m = NULL;
+            if (!OwnMethod(u, sel, &m)) continue;
+            NSString *tag = [NSString stringWithFormat:@"-[TTUGCUserInfo %@] → TT号", snObj];
+            if (MethodTaken(m, tag)) continue;
+            IMP orig = method_getImplementation(m);
+            SEL capturedSel = sel;
+            method_setImplementation(m, imp_implementationWithBlock(^id(id self) {
+                if (gFakeID.length && FeatOn(FeatProfileFake) &&
+                    (!FeatOn(FeatSelfOnly) || gLookSelfCtx)) return gFakeID;
+                return ((id (*)(id, SEL))orig)(self, capturedSel);
+            }));
+            gHookOK++;
+            gFeatHook[FeatProfileFake]++;
+        }
     } else {
         gHookMiss++;
         TLog(ChProfile, @"没有 TTUGCUserInfo，主页伪装装不上");
@@ -1289,6 +1305,11 @@ static IMP gOrigImageNamed;          // 原始 +[UIImage imageNamed:]
 static IMP gOrigImageNamedTrait;     // 原始 +[UIImage imageNamed:inBundle:compatibleWithTraitCollection:]
 static NSUInteger gLookTextHits;
 
+// v26：外观伪装的「仅自己可见」上下文。
+// 图标替换(+imageNamed:)与状态位hook没有 view 上下文，没法走 TTVIsSelfView，
+// 由 0.4s ticker 根据顶层控制器判断一次写到这里；默认 YES 避免首帧不生效。
+static BOOL gLookSelfCtx = YES;
+
 static void LookSetInt(NSString *key, NSInteger v) {
     NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
     [u setInteger:v forKey:key];
@@ -1457,6 +1478,8 @@ static UIImage *LookMysteryImage(void) {
 
 /// 文本替换：只认非常具体的文案，避免误伤别的倒计时 / 数字
 static NSString *LookRewriteText(NSString *text) {
+    // v26 仅自己可见：别人主页的文案保持官方原文
+    if (FeatOn(FeatSelfOnly) && !gLookSelfCtx) return text;
     if (!gLookTextOn || text.length == 0 || text.length > 40) return text;
     if (gLookNoble > 0) {
         if ([text containsString:@"暂未成为贵族"] || [text containsString:@"还未成为贵族"] ||
@@ -1644,6 +1667,8 @@ static void ApplyLookVisible(void) {
 static NSUInteger gImgSwapHits;
 
 static NSString *TTVImageTarget(NSString *name) {
+    // v26 仅自己可见：正在看别人主页时，图标一律不替换
+    if (FeatOn(FeatSelfOnly) && !gLookSelfCtx) return nil;
     if (!gLookTextOn || !name.length || name.length >= 64) return nil;
     NSString *n = [name lowercaseString];
     NSString *target = nil;
@@ -1742,6 +1767,9 @@ static void InstallFakeBool(Class c, const char *selName, BOOL (^want)(void)) {
     if (MethodTaken(m, tag)) return;
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self) {
+        // v26 仅自己可见：别人主页的状态位保持官方真实值
+        if (FeatOn(FeatSelfOnly) && !gLookSelfCtx)
+            return ((BOOL (*)(id, SEL))orig)(self, sel);
         if (want && want()) return YES;
         return ((BOOL (*)(id, SEL))orig)(self, sel);
     }));
@@ -1758,9 +1786,32 @@ static void InstallFakeU64(Class c, const char *selName, uint64_t (^want)(void))
     if (MethodTaken(m, tag)) return;
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^uint64_t(id self) {
+        // v26 仅自己可见：别人主页的数值位保持官方真实值
+        if (FeatOn(FeatSelfOnly) && !gLookSelfCtx)
+            return ((uint64_t (*)(id, SEL))orig)(self, sel);
         uint64_t v = want ? want() : 0;
         if (v) return v;
         return ((uint64_t (*)(id, SEL))orig)(self, sel);
+    }));
+    gHookOK++;
+}
+
+// v26 功能4：带一个 id 参数的 BOOL hook（给 ConversationService 的名字颜色状态位用）。
+// 只有开 SVIP 且当前是自己的页面时才返回 YES，让官方自己画金色渐变昵称。
+static void InstallFakeBoolArg1(Class c, const char *selName, BOOL (^want)(void)) {
+    if (!c || !selName) { gHookMiss++; return; }
+    SEL sel = sel_registerName(selName);
+    Method m = NULL;
+    if (!OwnMethod(c, sel, &m)) { gHookMiss++; return; }
+    NSString *tag = [NSString stringWithFormat:@"-[%@ %s] → 名字颜色",
+                     [NSString stringWithUTF8String:class_getName(c)], selName];
+    if (MethodTaken(m, tag)) return;
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^BOOL(id self, id arg) {
+        if (FeatOn(FeatSelfOnly) && !gLookSelfCtx)
+            return ((BOOL (*)(id, SEL, id))orig)(self, sel, arg);
+        if (want && want()) return YES;
+        return ((BOOL (*)(id, SEL, id))orig)(self, sel, arg);
     }));
     gHookOK++;
 }
@@ -1801,7 +1852,10 @@ static void InstallLookHooks(void) {
             SEL fs = sel_registerName("fLevel");
             Method fm = NULL;
             if (OwnMethod(ni, fs, &fm)) {
+                IMP origF = method_getImplementation(fm);   // v26：先存原始 IMP，避免自递归
                 method_setImplementation(fm, imp_implementationWithBlock(^float(id self) {
+                    if (FeatOn(FeatSelfOnly) && !gLookSelfCtx)
+                        return ((float (*)(id, SEL))origF)(self, fs);
                     return gLookNoble > 0 ? (float)gLookNoble : 0.0f;
                 }));
                 gHookOK++;
@@ -1809,7 +1863,10 @@ static void InstallLookHooks(void) {
             SEL is = sel_registerName("infoVersion");
             Method im = NULL;
             if (OwnMethod(ni, is, &im)) {
+                IMP origI = method_getImplementation(im);
                 method_setImplementation(im, imp_implementationWithBlock(^uint32_t(id self) {
+                    if (FeatOn(FeatSelfOnly) && !gLookSelfCtx)
+                        return ((uint32_t (*)(id, SEL))origI)(self, is);
                     return gLookNoble > 0 ? 1u : 0u;
                 }));
                 gHookOK++;
@@ -1832,6 +1889,67 @@ static void InstallLookHooks(void) {
             NSTimeInterval t = [[NSDate date] timeIntervalSince1970] + gLookNobleDays * 86400.0;
             return (uint64_t)t;
         });
+    }
+
+    // v26 功能5：贵族特权联动点亮 —— 本地贵族等级 >= 特权项等级时，isVisible 返回 YES。
+    // 特权宫格每个 TTNobilityPrivilege 对应一个 fLevel；官方按 isVisible 决定「已开启/未开启」。
+    Class np = objc_getClass("TTNobilityPrivilege");
+    if (np) {
+        SEL vis = sel_registerName("isVisible");
+        Method vm = NULL;
+        if (OwnMethod(np, vis, &vm)) {
+            NSString *tag = @"-[TTNobilityPrivilege isVisible] → 特权联动点亮";
+            if (!MethodTaken(vm, tag)) {
+                IMP orig = method_getImplementation(vm);
+                method_setImplementation(vm, imp_implementationWithBlock(^BOOL(id self) {
+                    if (FeatOn(FeatSelfOnly) && !gLookSelfCtx)
+                        return ((BOOL (*)(id, SEL))orig)(self, vis);
+                    if (gLookNoble > 0) {
+                        // 取这一项对应的等级：fLevel 优先，读不到就当 1
+                        NSInteger itemLv = 1;
+                        @try {
+                            SEL fs = sel_registerName("fLevel");
+                            if ([self respondsToSelector:fs]) {
+                                float fl = ((float (*)(id, SEL))objc_msgSend)(self, fs);
+                                if (fl > 0) itemLv = (NSInteger)(fl + 0.5f);
+                            }
+                        } @catch (NSException *e) {}
+                        if (itemLv <= gLookNoble) return YES;
+                    }
+                    return ((BOOL (*)(id, SEL))orig)(self, vis);
+                }));
+                gHookOK++;
+            }
+        }
+    }
+
+    // v26 功能4a：SVIP 挚友墙权限图标 —— 让官方按 SVIP 状态自己画锁/SVIP 图标
+    Class tp = objc_getClass("TTSuperPlayer");
+    if (tp) {
+        // getMySvipFellowVisible：Q 类型，非 0 = 已授权可见（挚友墙 SVIP 图标出现的前置）
+        SEL gv = sel_registerName("getMySvipFellowVisible");
+        Method gvm = NULL;
+        if (OwnMethod(tp, gv, &gvm)) {
+            NSString *tag = @"-[TTSuperPlayer getMySvipFellowVisible] → SVIP挚友墙";
+            if (!MethodTaken(gvm, tag)) {
+                IMP orig = method_getImplementation(gvm);
+                method_setImplementation(gvm, imp_implementationWithBlock(^uint64_t(id self) {
+                    if (FeatOn(FeatSelfOnly) && !gLookSelfCtx)
+                        return ((uint64_t (*)(id, SEL))orig)(self, gv);
+                    if (gLookMember == TTMemberSVIP || gLookMember == TTMemberYearSVIP) return 1;
+                    return ((uint64_t (*)(id, SEL))orig)(self, gv);
+                }));
+                gHookOK++;
+            }
+        }
+    }
+
+    // v26 功能4b：SVIP 昵称金色 —— 名字颜色状态位（SVIP 及以上才染金）
+    Class cs = objc_getClass("ConversationService");
+    if (cs) {
+        BOOL (^gold)(void) = ^BOOL { return gLookMember == TTMemberSVIP || gLookMember == TTMemberYearSVIP; };
+        InstallFakeBoolArg1(cs, "getNameColorStateWithAccount:", gold);
+        InstallFakeBoolArg1(cs, "getNameColorStateWithInfo:", gold);
     }
 
     // 图标按名替换（SVIP / 超级玩家 / 贵族 / 神秘人）
@@ -2331,6 +2449,31 @@ static BOOL TTVIsSelfView(UIView *v) {
     return YES;
 }
 
+// v26：运行时问 TT 要「我的页余额控件」的真实 accessibilityIdentifier。
+// TTSCHomeMyProfileIds 的四个类方法返回的就是这些 id（字符串不在包里，运行时才拼出来），
+// 拿它们精确匹配，比猜 "coinbalance" 之类的子串可靠得多。
+static NSArray *gWalletCoinIds, *gWalletDiamondIds;
+static void TTVLoadWalletIdentifiers(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    NSMutableArray *coins = [NSMutableArray array], *diamonds = [NSMutableArray array];
+    Class ids = objc_getClass("TTSCHomeMyProfileIds");
+    if (ids) {
+        for (NSString *m in @[@"idCoinBalance", @"idCoinBalanceText"])
+            @try { id s = [ids performSelector:NSSelectorFromString(m)];
+                   if ([s isKindOfClass:[NSString class]] && [s length]) [coins addObject:[s lowercaseString]]; }
+            @catch (NSException *e) {}
+        for (NSString *m in @[@"idDiamondBalance", @"idDiamondBalanceText"])
+            @try { id s = [ids performSelector:NSSelectorFromString(m)];
+                   if ([s isKindOfClass:[NSString class]] && [s length]) [diamonds addObject:[s lowercaseString]]; }
+            @catch (NSException *e) {}
+    }
+    gWalletCoinIds = coins;
+    gWalletDiamondIds = diamonds;
+    TLog(ChProfile, @"我的页余额控件 ID：T豆=%@ 红钻=%@", coins, diamonds);
+}
+
 static NSString *LookByIdentifier(UIView *v, NSString *text) {
     if (!v) return nil;
     NSString *ident = nil;
@@ -2339,14 +2482,17 @@ static NSString *LookByIdentifier(UIView *v, NSString *text) {
     NSString *l = TTVNorm(ident);
 
     // 钱包的 T豆 / 红钻：跟「伪装」总开关无关，改了钱包就必须在我的页顶部看到
-    if ([l containsString:@"coinbalancetext"] || [l isEqualToString:@"idcoinbalance"]) {
+    if ([l containsString:@"coinbalancetext"] || [l isEqualToString:@"idcoinbalance"] ||
+        [gWalletCoinIds containsObject:l]) {
         return FmtNum(WalletCoins());
     }
-    if ([l containsString:@"diamondbalancetext"] || [l isEqualToString:@"iddiamondbalance"]) {
+    if ([l containsString:@"diamondbalancetext"] || [l isEqualToString:@"iddiamondbalance"] ||
+        [gWalletDiamondIds containsObject:l]) {
         return FmtNum(WalletDiamond());
     }
-    // 自定义 TT 号：只要填了就生效
-    if ([l containsString:@"userid"]) {
+    // 自定义 TT 号：只要填了就生效（v26：放宽匹配，兼容 idaccount / usercode / ttid）
+    if ([l containsString:@"userid"] || [l containsString:@"ttid"] ||
+        ([l containsString:@"account"] && ![l containsString:@"coin"])) {
         return gFakeID.length ? gFakeID : nil;
     }
 
@@ -6762,7 +6908,7 @@ static void WalletMysteryOff(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 25;
+static const NSInteger kBuildNo = 26;
 
 
 #pragma mark - v20 主页数字直写 / 侧边栏入口
@@ -6869,11 +7015,12 @@ static void TTVScanProfile(UIView *v, int *budget) {
     if (ident.length) {
         NSString *l = TTVNorm(ident);
         BOOL minePage = TTVIsSelfView(v);
-        if ([l containsString:@"coinbalance"]) {
+        if ([l containsString:@"coinbalance"] || [gWalletCoinIds containsObject:l]) {
             TTVForceText(v, FmtNum(WalletCoins()));
-        } else if ([l containsString:@"diamondbalance"]) {
+        } else if ([l containsString:@"diamondbalance"] || [gWalletDiamondIds containsObject:l]) {
             TTVForceText(v, FmtNum(WalletDiamond()));
-        } else if (gFakeID.length && [l containsString:@"userid"]) {
+        } else if (gFakeID.length && ([l containsString:@"userid"] || [l containsString:@"ttid"] ||
+                   ([l containsString:@"account"] && ![l containsString:@"coin"]))) {
             TTVForceText(v, gFakeID);
         } else if (minePage && gFeat[FeatProfileFake] &&
                    ([l containsString:@"visitorscount"] || [l containsString:@"visitorstotal"] ||
@@ -7357,10 +7504,69 @@ static void TTVSyncCopyButton(void) {
     gCopyBtn.hidden = NO;
 }
 
+// v26 仅自己可见：判断当前可见页面是不是「自己的」页面。
+// 思路：沿 topViewController 找用户模型比 uid；个人中心/我 一定算自己；
+// 拿不到模型时看有没有「关注」按钮（别人主页一定有）。默认按「自己」处理。
+static void TTVRefreshLookSelfContext(void) {
+    if (!FeatOn(FeatSelfOnly)) { gLookSelfCtx = YES; return; }
+    BOOL selfPage = YES;
+    @try {
+        UIWindow *w = KeyWin();
+        UIViewController *top = w.rootViewController;
+        for (int i = 0; i < 12 && top; i++) {
+            UIViewController *nx = nil;
+            if (top.presentedViewController) nx = top.presentedViewController;
+            else if ([top isKindOfClass:[UINavigationController class]])
+                nx = ((UINavigationController *)top).visibleViewController;
+            else if ([top isKindOfClass:[UITabBarController class]])
+                nx = ((UITabBarController *)top).selectedViewController;
+            if (!nx || nx == top) break;
+            top = nx;
+        }
+        if (!top) { gLookSelfCtx = YES; return; }
+        NSString *cn = NSStringFromClass([top class]);
+        if ([cn containsString:@"PersonalCenter"]) { selfPage = YES; }
+        else {
+            // 取顶层控制器的用户模型 uid
+            uint64_t me = tt_myUid();
+            uint64_t uid = 0;
+            for (NSString *k in @[@"userInfo", @"user", @"userModel", @"model",
+                                  @"profileModel", @"info", @"playerInfo"]) {
+                id o = nil;
+                @try { o = [top valueForKey:k]; } @catch (NSException *e) { o = nil; }
+                if (!o || [o isKindOfClass:[NSNull class]]) continue;
+                @try {
+                    id u = [o valueForKey:@"uid"];
+                    if ([u respondsToSelector:@selector(unsignedLongLongValue)]) {
+                        uint64_t x = [u unsignedLongLongValue];
+                        if (x) { uid = x; break; }
+                    }
+                } @catch (NSException *e) {}
+            }
+            if (uid && me) selfPage = (uid == me);
+            else if (uid && !me) selfPage = NO;   // 拿到别人 uid 但还没取到我的 → 谨慎按别人
+            else {
+                // 兜底：顶层视图里若出现「关注 / 已关注」按钮 → 别人主页
+                UIView *vv = top.view;
+                for (UIView *b in vv.subviews) {
+                    NSString *t = @"";
+                    @try { t = [(id)b currentTitle] ?: @""; } @catch (NSException *e) {}
+                    if ([t isEqualToString:@"关注"] || [t isEqualToString:@"已关注"] ||
+                        [t isEqualToString:@"+ 关注"]) { selfPage = NO; break; }
+                }
+            }
+        }
+    } @catch (NSException *e) { selfPage = YES; }
+    gLookSelfCtx = selfPage;
+}
+
 static void TTVTickBody(void) {
     if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
     UIWindow *w = KeyWin();
     if (!w) return;
+
+    // v26：先刷新外观伪装的主体上下文（仅自己可见）
+    @try { TTVRefreshLookSelfContext(); } @catch (NSException *e) {}
 
     gSideFound = NO;
     int budget = 3500;
@@ -7423,6 +7629,7 @@ __attribute__((constructor)) static void TTVInit(void) {
         FakeInitDefaults();
         LookLoad();
         WalletLoad();
+        TTVLoadWalletIdentifiers();   // v26：运行时取「我的页余额」控件真实 ID
 
         NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
         NSInteger build = [u integerForKey:@"ttvc_build"];
