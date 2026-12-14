@@ -78,6 +78,7 @@ typedef NS_ENUM(NSInteger, TTLogCh) {
     ChEnterTip,   // 进场提示
     ChLook,       // 外观（会员 / 贵族 / 神秘人）
     ChDress,      // 装扮 / 特别关心 / 背景 / 气泡
+    ChGlass,      // v28：Tab栏液态玻璃（独立通道，出问题看这里）
     ChCount
 };
 
@@ -105,6 +106,7 @@ static NSString *ChName(TTLogCh c) {
         case ChEnterTip: return @"进场提示";
         case ChLook:   return @"外观";
         case ChDress:  return @"装扮";
+        case ChGlass:  return @"Tab玻璃";
         default:       return @"其他";
     }
 }
@@ -124,6 +126,7 @@ static NSUInteger ChCap(TTLogCh c) {
         case ChBadge:  return 40;
         case ChLook:   return 40;
         case ChDress:  return 40;
+        case ChGlass:  return 120;   // 诊断日志要够长，方便一次看全
         default:       return 30;
     }
 }
@@ -229,7 +232,7 @@ static const FeatMeta kFeat[FeatCount] = {
     [FeatDressFake]   = {"ttvc_f_dress_fake", "装扮与关心",  "房间装扮/特别关心/聊天背景/气泡", NO,  NO,  ChDress},
     [FeatAutoReport]  = {"ttvc_f_auto_report", "脏话自动处理", "检测到脏话当场本地屏蔽并记录",   NO,  NO,  ChKeyword},
     [FeatSelfOnly]    = {"ttvc_f_self_only", "仅自己可见", "伪装只在你的页面生效，别人的主页保持真实", YES, NO,  ChProfile},
-    [FeatTabGlass]    = {"ttvc_f_tab_glass", "Tab栏液态玻璃", "底部Tab栏背景加系统玻璃(26+原生/以下磨砂)，图标与切换不变", YES, NO,  ChTheme},
+    [FeatTabGlass]    = {"ttvc_f_tab_glass", "Tab栏液态玻璃", "底部Tab栏背景加系统玻璃(26+原生/以下磨砂)，图标与切换不变", YES, NO,  ChGlass},
 };
 
 static BOOL gFeat[FeatCount];
@@ -2870,28 +2873,45 @@ static NSString *ProbeClasses(NSString *keyword) {
     return out;
 }
 
-// ==================== v27：底部 Tab 栏液态玻璃背景（图标 / 切换完全不变） ====================
+// ==================== v28：底部 Tab 栏液态玻璃背景（图标 / 切换完全不变） ====================
 // 系统原生方案：玻璃层作为 UIVisualEffectView 插在 TabBar 的系统背景之上、图标按钮之下(index 1)，
 // 图标与文字是系统 UITabBarButton 画的，位于玻璃层之上，选中切换走官方 appearance，一概不碰。
 // iOS 26+ 用官方 UIGlassEffect；低于 26 自动降级为系统磨砂 UIBlurEffect。
+// v28：独立 ChGlass 日志通道 + 诊断按钮 + 兜底 hook(UITabBar) + 周期扫描，出问题看日志即可定位。
 
 static char kTTVTabGlassMark;   // associated-object key：标记玻璃层，保证幂等
-static const NSInteger kTTVTabGlassTag = 2701;
+static const NSInteger kTTVTabGlassTag = 2801;
+
+// 当前系统里到底能不能拿到原生玻璃类（诊断用，避免重复判断）
+static BOOL TTVHasNativeGlass(void) { return NSClassFromString(@"UIGlassEffect") != nil; }
+
+static NSString *TTVIOSVer(void) {
+    @try {
+        if ([[UIDevice currentDevice] respondsToSelector:@selector(systemVersion)])
+            return [UIDevice currentDevice].systemVersion;
+    } @catch (NSException *e) {}
+    return @"?";
+}
 
 // 运行时创建玻璃效果对象。用 NSClassFromString / objc_msgSend，避免编译期依赖 iOS 26 SDK。
 static UIVisualEffect *TTVTabGlassEffect(void) {
     UIVisualEffect *eff = nil;
+    NSString *how = @"磨砂降级";
     Class G = NSClassFromString(@"UIGlassEffect");
+    TLog(ChGlass, @"创建玻璃：iOS %@ · UIGlassEffect 类 %@", TTVIOSVer(), G ? @"存在" : @"不存在(将降级)");
     if (G) {
         @try {
             // UIGlassEffect 有 -initWithStyle:（UIGlassEffectStyle，0 = .regular）与 -init
             SEL isel = sel_registerName("initWithStyle:");
-            if (class_getInstanceMethod(G, isel)) {
+            BOOL hasStyle = class_getInstanceMethod(G, isel) != NULL;
+            TLog(ChGlass, @"  UIGlassEffect -initWithStyle: %@", hasStyle ? @"有" : @"无(用 init)");
+            if (hasStyle) {
                 eff = ((id (*)(id, SEL, NSInteger))objc_msgSend)([G alloc], isel, 0);
             }
             if (!eff) eff = ((id (*)(id, SEL))objc_msgSend)([G alloc], @selector(init));
+            if (eff) how = hasStyle ? @"原生玻璃(style=0)" : @"原生玻璃(init)";
         } @catch (NSException *e) {
-            TLog(ChTheme, @"UIGlassEffect 创建异常，降级磨砂：%@", e.reason);
+            TLog(ChGlass, @"UIGlassEffect 创建异常，降级磨砂：%@", e.reason);
             eff = nil;
         }
     }
@@ -2899,16 +2919,31 @@ static UIVisualEffect *TTVTabGlassEffect(void) {
         // iOS 26 以下 / 创建失败：磨砂液态玻璃近似（min deployment 13.0，公开枚举直接用）
         eff = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
     }
+    TLog(ChGlass, @"  最终效果：%@（%@）", how, NSStringFromClass([eff class]));
     return eff;
 }
 
-// 保证 bar 上有且仅有一层玻璃，且永远压在最底层。返回是否做了改动。
+// 判断一个视图是否「看起来像底栏」：UITabBar 子类，或类名含 tabbar（大小写不敏感）。
+// TT 的自定义底栏可能是纯 UIView，不能只靠 isKindOfClass:[UITabBar class]。
+static BOOL TTVIsTabBarLike(UIView *v) {
+    if (!v) return NO;
+    if ([v isKindOfClass:[UITabBar class]]) return YES;
+    NSString *cn = NSStringFromClass([v class]);
+    return [cn rangeOfString:@"tabbar" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+// 保证 bar 上有且仅有一层玻璃，且永远压在图标之下。返回是否做了改动。
 static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
     if (!bar) return NO;
+    NSString *bn = NSStringFromClass([bar class]);
     if (!FeatOn(FeatTabGlass)) {
         // 开关关闭：移除已有玻璃层
         UIView *old = objc_getAssociatedObject(bar, &kTTVTabGlassMark);
-        if (old) { [old removeFromSuperview]; objc_setAssociatedObject(bar, &kTTVTabGlassMark, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+        if (old) {
+            [old removeFromSuperview];
+            objc_setAssociatedObject(bar, &kTTVTabGlassMark, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            TLog(ChGlass, @"开关关闭：移除 %@ 上的玻璃层", bn);
+        }
         return NO;
     }
     UIView *glass = objc_getAssociatedObject(bar, &kTTVTabGlassMark);
@@ -2926,12 +2961,17 @@ static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
         // 图标是系统 UITabBarButton / TTTabbar.centerButton，位于玻璃层之上，外观与点击都不受影响。
         NSUInteger at = bar.subviews.count > 0 ? 1 : 0;
         [bar insertSubview:glass atIndex:at];
-        TLog(ChTheme, @"Tab栏液态玻璃：已插入（%@）", NSClassFromString(@"UIGlassEffect") ? @"原生玻璃" : @"磨砂降级");
+        TLog(ChGlass, @"已插入玻璃：bar=%@ frame=%@ subviews=%lu 插入位=%lu（原生玻璃=%@）",
+             bn, NSStringFromCGRect(bar.bounds), (unsigned long)bar.subviews.count,
+             (unsigned long)at, TTVHasNativeGlass() ? @"是" : @"否-磨砂");
     } else {
         // 被官方外观刷新顶到前面了 → 压回图标层之下
         NSUInteger at = bar.subviews.count > 0 ? 1 : 0;
-        if ([bar.subviews indexOfObject:glass] != at) {
+        NSUInteger cur = [bar.subviews indexOfObject:glass];
+        if (cur != at) {
             [bar insertSubview:glass atIndex:at];
+            TLog(ChGlass, @"层级校正：%@ 玻璃位 %lu→%lu（subviews=%lu）",
+                 bn, (unsigned long)cur, (unsigned long)at, (unsigned long)bar.subviews.count);
         }
     }
     // 帧与交互每次校正（幂等：只有真变了才改，避免 layout 递归）
@@ -2940,32 +2980,53 @@ static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
     return YES;
 }
 
-// 递归遍历某视图树，对所有 UITabBar（含 TTTabbar 子类）应用玻璃。
-static void TTVApplyGlassInViewTree(UIView *v) {
+// 递归遍历某视图树，对所有「像底栏」的视图应用玻璃。命中数累加到 *hit。
+static void TTVApplyGlassInViewTree(UIView *v, NSInteger *hit) {
     if (!v) return;
-    if ([v isKindOfClass:[UITabBar class]]) TTVEnsureTabGlassOnBar(v);
-    NSArray *subs = v.subviews;
-    for (UIView *s in subs) TTVApplyGlassInViewTree(s);
-}
-
-// 开关切换 / 安装后主动应用一次（供 FeatSet 与 hook 安装后调用）
-static void TTVApplyTabGlassNow(void) {
-    UIApplication *app = [UIApplication sharedApplication];
-    for (UIWindow *w in app.windows) {
-        TTVApplyGlassInViewTree(w);
+    if (TTVIsTabBarLike(v)) {
+        if (hit) (*hit)++;
+        TTVEnsureTabGlassOnBar(v);
     }
+    for (UIView *s in v.subviews) TTVApplyGlassInViewTree(s, hit);
 }
 
-// hook 落点：TT 自定义 TabBar 子类 _TtC13HomeComponent8TTTabbar 的 -layoutSubviews (v16@0:8)。
+// 最近一次扫描结果（诊断用）。初值 -1 保证第一次扫描一定写日志。
+static NSInteger gTTVGlassBarHits = -1;
+static NSInteger gTTVGlassWinCount = 0;
+
+// 开关切换 / 安装后 / ticker 周期调用：扫描所有可见 window 应用玻璃。
+static void TTVApplyTabGlassNow(void) {
+    NSInteger bars = 0, wins = 0;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (!w || w.hidden) continue;
+        wins++;
+        TTVApplyGlassInViewTree(w, &bars);
+    }
+    // 只在命中数变化时打日志（初值 -1 → 首次必打）；命中 0 = 没找到底栏 = 「没生效」典型症状
+    if (bars != gTTVGlassBarHits) {
+        TLog(ChGlass, @"扫描：可见windows=%ld · 命中底栏=%ld · 已装hook=%lu",
+             (long)wins, (long)bars, (unsigned long)gFeatHook[FeatTabGlass]);
+    }
+    gTTVGlassBarHits = bars;
+    gTTVGlassWinCount = wins;
+}
+
+// hook 落点：① TT 自定义 TabBar _TtC13HomeComponent8TTTabbar / TTTabbar 的 -layoutSubviews；
+// ② 兜底 hook 系统 UITabBar 的 -layoutSubviews（TT 底栏若继承 UITabBar 且没有自有实现时覆盖）。
 // 保留原始 IMP，call orig 后再确保玻璃层，避免 v23 那种自递归。
-static void InstallTabGlassHooks(void) {
-    Class cls = NSClassFromString(@"_TtC13HomeComponent8TTTabbar");
-    if (!cls) cls = NSClassFromString(@"TTTabbar");
-    if (!cls) { TLog(ChTheme, @"Tab栏玻璃：未找到 TTTabbar 类，跳过"); return; }
+static void TTVHookTabBarLayout(Class cls, NSString *label) {
     SEL sel = sel_registerName("layoutSubviews");
     Method m = NULL;
-    if (!OwnMethod(cls, sel, &m)) { TLog(ChTheme, @"Tab栏玻璃：TTTabbar 无自有 layoutSubviews"); return; }
-    if (MethodTaken(m, @"TabGlass-layoutSubviews")) return;
+    if (!cls) { TLog(ChGlass, @"hook %@：类为空，跳过", label); return; }
+    if (!OwnMethod(cls, sel, &m)) {
+        TLog(ChGlass, @"hook %@：%@ 无自有 layoutSubviews（继承实现，靠 UITabBar 兜底）", label, NSStringFromClass(cls));
+        return;
+    }
+    NSString *tag = [NSString stringWithFormat:@"TabGlass-%@-layoutSubviews", label];
+    if (MethodTaken(m, tag)) {
+        TLog(ChGlass, @"hook %@：%@ 的 layoutSubviews 已被占用，跳过", label, NSStringFromClass(cls));
+        return;
+    }
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^(id self) {
         @try { ((void (*)(id, SEL))orig)(self, sel); } @catch (NSException *e) {}
@@ -2975,12 +3036,79 @@ static void InstallTabGlassHooks(void) {
     }));
     gHookOK++;
     gFeatHook[FeatTabGlass]++;
-    TLog(ChTheme, @"Tab栏玻璃：已接管 TTTabbar layoutSubviews");
+    TLog(ChGlass, @"hook 成功：%@ (%@) 的 layoutSubviews 已接管", label, NSStringFromClass(cls));
+}
+
+static void InstallTabGlassHooks(void) {
+    TLog(ChGlass, @"===== 安装 Tab 栏玻璃 hook 开始（开关=%@）=====", FeatOn(FeatTabGlass) ? @"开" : @"关");
+    Class custom = NSClassFromString(@"_TtC13HomeComponent8TTTabbar");
+    if (!custom) custom = NSClassFromString(@"TTTabbar");
+    if (custom) {
+        TLog(ChGlass, @"找到自定义底栏类：%@", NSStringFromClass(custom));
+        TTVHookTabBarLayout(custom, @"TTTabbar");
+    } else {
+        TLog(ChGlass, @"未找到自定义底栏类(_TtC13HomeComponent8TTTabbar / TTTabbar)，仅用 UITabBar 兜底");
+    }
+    // 兜底：系统 UITabBar 一定有自有 layoutSubviews，保证至少有一个触发点
+    TTVHookTabBarLayout([UITabBar class], @"UITabBar-兜底");
+    TLog(ChGlass, @"===== 安装完成：TabGlass hook 数=%lu =====", (unsigned long)gFeatHook[FeatTabGlass]);
     // 安装后延迟应用一次（此时 TabBar 可能还没布局出来）
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        @try { TTVApplyTabGlassNow(); } @catch (NSException *e) {}
+        @try { TTVApplyTabGlassNow(); } @catch (NSException *e) { TLog(ChGlass, @"延迟应用异常：%@", e.reason); }
     });
+}
+
+// v28：手动诊断。面板「维护 → Tab玻璃诊断」调用，一次写全当前状态，方便直接按日志定位。
+static void TTVGlassDiag(void) {
+    TLog(ChGlass, @"========== Tab玻璃诊断 开始 ==========");
+    id raw = [[NSUserDefaults standardUserDefaults] objectForKey:@"ttvc_f_tab_glass"];
+    TLog(ChGlass, @"开关：内存=%@ · 保存值=%@ · iOS=%@ · 原生UIGlassEffect=%@",
+         FeatOn(FeatTabGlass) ? @"开" : @"关",
+         raw ? [raw description] : @"(未写,用默认YES)",
+         TTVIOSVer(), TTVHasNativeGlass() ? @"有" : @"无→只会是磨砂降级");
+    TLog(ChGlass, @"hook：TabGlass装=%lu · 全部成功=%lu · 全部跳过=%lu · 上次扫描(底栏%ld/window%ld)",
+         (unsigned long)gFeatHook[FeatTabGlass], (unsigned long)gHookOK, (unsigned long)gHookMiss,
+         (long)gTTVGlassBarHits, (long)gTTVGlassWinCount);
+
+    NSUInteger winIdx = 0, barIdx = 0, totalNodes = 0;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        winIdx++;
+        TLog(ChGlass, @"window#%lu 类=%@ hidden=%@ frame=%@",
+             (unsigned long)winIdx, NSStringFromClass([w class]),
+             w.hidden ? @"YES" : @"NO", NSStringFromCGRect(w.frame));
+        // 迭代式遍历（不用递归 block），找「像底栏」的视图
+        NSMutableArray *stack = [NSMutableArray arrayWithArray:w.subviews];
+        while (stack.count && totalNodes < 5000) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            totalNodes++;
+            if (TTVIsTabBarLike(v)) {
+                barIdx++;
+                UIView *glass = objc_getAssociatedObject(v, &kTTVTabGlassMark);
+                NSString *glassState;
+                if (!glass) glassState = @"无";
+                else if (!glass.superview) glassState = @"有但未挂载";
+                else {
+                    NSUInteger gi = [v.subviews indexOfObject:glass];
+                    glassState = [NSString stringWithFormat:@"已挂载 位=%lu/%lu frame=%@",
+                                  (unsigned long)gi, (unsigned long)v.subviews.count,
+                                  NSStringFromCGRect(glass.frame)];
+                }
+                TLog(ChGlass, @"  底栏#%lu 类=%@ frame=%@ 是UITabBar=%@ subviews=%lu 玻璃=%@",
+                     (unsigned long)barIdx, NSStringFromClass([v class]), NSStringFromCGRect(v.frame),
+                     [v isKindOfClass:[UITabBar class]] ? @"是" : @"否-自定义",
+                     (unsigned long)v.subviews.count, glassState);
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    TLog(ChGlass, @"遍历：window=%lu · 底栏=%lu · 节点=%lu",
+         (unsigned long)winIdx, (unsigned long)barIdx, (unsigned long)totalNodes);
+    if (barIdx == 0) TLog(ChGlass, @"[注意] 没找到任何底栏视图 → 这就是没生效的原因：类名不匹配或底栏还没加载");
+    else if (!gFeatHook[FeatTabGlass]) TLog(ChGlass, @"[注意] 找到底栏但 hook=0 → layoutSubviews 没接管，只能靠周期扫描");
+    else TLog(ChGlass, @"结论：底栏存在且 hook 已装；若仍看不到玻璃，检查上面玻璃层状态/位置/效果类型");
+    TLog(ChGlass, @"========== Tab玻璃诊断 结束 ==========");
 }
 
 static void InstallAllHooks(void) {
@@ -3563,12 +3691,14 @@ static void      GuestKickAll(void);
     ]);
     UIView *globalCard = Card(@"全局", @[
         [self swRow:FeatSelfOnly],
+        [self swRow:FeatTabGlass],
         [self swRow:FeatBadge],
         [self swRow:FeatDark],
         [self swRow:FeatLight],
         [self swRow:FeatSpoof],
     ]);
     UIView *opsCard = Card(@"维护", @[
+        ButtonRow(@"Tab玻璃诊断（写日志）", self, @selector(onGlassDiag)),
         ButtonRow(@"配置恢复（只重置功能开关）", self, @selector(onResetFeat)),
         ButtonRow(@"重新安装全部 hook", self, @selector(onRescan)),
         ButtonRow(@"探测类名（定位界面用）", self, @selector(onProbe)),
@@ -4411,6 +4541,12 @@ static void      GuestKickAll(void);
         InstallAllHooks();
         dispatch_async(dispatch_get_main_queue(), ^{ [self onRefresh]; });
     });
+}
+
+- (void)onGlassDiag {
+    TTVGlassDiag();
+    TLog(ChGlass, @"诊断已写入日志，可在「日志 → Tab玻璃」查看/复制");
+    [self showLog:ChGlass];
 }
 
 - (void)onClearCrash {
@@ -7034,7 +7170,7 @@ static void WalletMysteryOff(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 27;
+static const NSInteger kBuildNo = 28;
 
 
 #pragma mark - v20 主页数字直写 / 侧边栏入口
@@ -7708,6 +7844,11 @@ static void TTVTickBody(void) {
     static NSInteger tickN;
     if (++tickN % 3 == 0) {
         @try { TTVSyncCopyButton(); } @catch (NSException *e) {}
+        // v28：Tab 玻璃周期兜底 —— hook 没接管 / 底栏晚加载时也能补上。
+        // 扫描幂等（已有玻璃只校正层级/帧，不重建），命中数不变时不打日志。
+        if (FeatOn(FeatTabGlass)) {
+            @try { TTVApplyTabGlassNow(); } @catch (NSException *e) {}
+        }
     }
 
     if (!gSideBtn) return;
