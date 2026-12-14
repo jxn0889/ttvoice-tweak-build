@@ -3113,7 +3113,9 @@ static void TTVUpdateSelectionCapsule(UIView *bar, UIView *box) {
         if (it && [tb.items containsObject:it]) idx = (NSInteger)[tb.items indexOfObject:it];
     }
     if (idx >= 0 && idx < (NSInteger)btns.count) sel = btns[(NSUInteger)idx];
-    if (!sel) for (UIView *b in btns) if (b.isSelected) { sel = b; break; }
+    if (!sel) for (UIView *b in btns) {
+        if ([b isKindOfClass:[UIControl class]] && ((UIControl *)b).isSelected) { sel = b; break; }
+    }
     if (!sel) { cap.hidden = YES; return; }
     CGRect bf = [box convertRect:sel.bounds fromView:sel];
     CGRect cf = CGRectInset(bf, 6, 5);
