@@ -2950,7 +2950,7 @@ static UIVisualEffect *TTVTabGlassEffect(void) {
     }
     if (!eff) {
         // iOS 26 以下 / 创建失败：磨砂近似（min deployment 13.0，公开枚举直接用）
-        eff = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+        eff = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
         gTTVGlassHow = @"磨砂降级(非真液态)";
     }
     TLog(ChGlass, @"  最终效果：%@（%@）", gTTVGlassHow, NSStringFromClass([eff class]));
@@ -3002,21 +3002,20 @@ static void TTVClearStrayGlassInTree(UIView *v) {
     for (UIView *s in subs) TTVClearStrayGlassInTree(s);
 }
 
-// v29：悬浮玻璃几何。iOS 26 原生悬浮 Tab 栏是「圆角玻璃岛」浮在内容之上，四周留边、下方露出内容。
-// 这里把玻璃做成内缩圆角卡片：左右各缩 8，底部缩到 bar 内容高度内（避开 home indicator 安全区），
-// 顶部不顶边，圆角 ~22，配柔和阴影，形成悬浮感；图标/文字仍是系统按钮，压在玻璃之上，位置完全不变。
+// v31：悬浮玻璃几何。对照真机参考（iOS 26 微信液态 Tab 栏）：
+// 岛体左右各缩 12、上下各缩 4，圆角取高度一半（真正的胶囊，不是 22 的方片），
+// 玻璃本体几乎无色 —— 只靠系统玻璃材质去折射下方内容，不靠任何彩色渐变。
 static CGRect TTVGlassFloatRect(UIView *bar) {
     CGRect b = bar.bounds;
-    // UITabBar 的 bounds 含底部安全区；真正的按钮区高度取内容高度（去掉 safeAreaInsets.bottom）
     CGFloat safeBottom = 0;
     if (@available(iOS 11.0, *)) safeBottom = bar.safeAreaInsets.bottom;
     CGFloat contentH = b.size.height - safeBottom;
-    if (contentH < 40) contentH = b.size.height;   // 拿不到安全区时退化为整条
-    CGFloat side = 8;                              // 左右内缩
-    CGFloat topPad = 3;                            // 顶部留边
-    CGFloat bottomPad = 6;                         // 玻璃岛底部到按钮区底边留边
+    if (contentH < 40) contentH = b.size.height;
+    CGFloat side = 12;
+    CGFloat topPad = 4;
+    CGFloat bottomPad = 4;
     CGFloat h = contentH - topPad - bottomPad;
-    if (h < 34) h = contentH;
+    if (h < 36) { h = contentH; topPad = 0; bottomPad = 0; }
     return CGRectMake(b.origin.x + side, b.origin.y + topPad,
                       b.size.width - side * 2, h);
 }
@@ -3050,7 +3049,7 @@ static void TTVHideSystemBarBackground(UIView *bar, BOOL hide) {
     }
     for (UIView *s in [bar.subviews copy]) {
         if (!s || s.hidden) continue;
-        if (s.tag >= kTTVTabGlassTag && s.tag <= kTTVTabGlassTag + 3) continue;   // 别动自己的岛
+        if (s.tag >= kTTVTabGlassTag && s.tag <= kTTVTabGlassTag + 4) continue;   // 别动自己的岛
         const char *cn = object_getClassName(s);
         BOOL named = cn && (strstr(cn, "BarBackground") || strstr(cn, "barBackground"));
         BOOL opaque = s.backgroundColor && CGColorGetAlpha(s.backgroundColor.CGColor) > 0.5;
@@ -3066,6 +3065,164 @@ static void TTVHideSystemBarBackground(UIView *bar, BOOL hide) {
          NSStringFromClass([bar class]), (unsigned long)hid.count);
 }
 
+// v31：胶囊圆角跟随高度（圆角 = 高度/2），比固定 22 更像原生液态 Tab 栏
+static void TTVSetIslandRadius(UIView *box, CGFloat r) {
+    box.layer.cornerRadius = r;
+    box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:box.bounds cornerRadius:r].CGPath;
+    for (UIView *s in box.subviews) {
+        if (s.tag == kTTVTabGlassTag + 1 || s.tag == kTTVTabGlassTag + 2 || s.tag == kTTVTabGlassTag + 3)
+            s.layer.cornerRadius = r;
+    }
+}
+
+// v31：选中态的玻璃胶囊（参考图里「消息」后面那块更亮的胶囊），跟随选中按钮滑动
+static void TTVUpdateSelectionCapsule(UIView *bar, UIView *box) {
+    UIView *cap = nil;
+    for (UIView *s in box.subviews) if (s.tag == kTTVTabGlassTag + 4) { cap = s; break; }
+    if (!cap) {
+        cap = [[UIView alloc] initWithFrame:CGRectZero];
+        cap.tag = kTTVTabGlassTag + 4;
+        cap.userInteractionEnabled = NO;
+        cap.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.26];
+        cap.layer.borderWidth = 0.5;
+        cap.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
+        cap.layer.cornerCurve = kCACornerCurveContinuous;
+        [box addSubview:cap];
+    }
+    NSMutableArray *btns = [NSMutableArray array];
+    for (UIView *s in bar.subviews) {
+        if (!s || s.tag == kTTVTabGlassTag) continue;
+        const char *cn = object_getClassName(s);
+        if (cn && strstr(cn, "TabBarButton")) [btns addObject:s];
+    }
+    if (btns.count == 0) {
+        for (UIView *s in bar.subviews) {
+            if (!s || s.tag == kTTVTabGlassTag) continue;
+            if ([s isKindOfClass:[UIControl class]]) [btns addObject:s];
+        }
+    }
+    if (btns.count == 0) { cap.hidden = YES; return; }
+    [btns sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        return a.frame.origin.x < b.frame.origin.x ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    UIView *sel = nil;
+    NSInteger idx = -1;
+    if ([bar isKindOfClass:[UITabBar class]]) {
+        UITabBar *tb = (UITabBar *)bar;
+        UITabBarItem *it = tb.selectedItem;
+        if (it && [tb.items containsObject:it]) idx = (NSInteger)[tb.items indexOfObject:it];
+    }
+    if (idx >= 0 && idx < (NSInteger)btns.count) sel = btns[(NSUInteger)idx];
+    if (!sel) for (UIView *b in btns) if (b.isSelected) { sel = b; break; }
+    if (!sel) { cap.hidden = YES; return; }
+    CGRect bf = [box convertRect:sel.bounds fromView:sel];
+    CGRect cf = CGRectInset(bf, 6, 5);
+    if (cf.size.width < 20 || cf.size.height < 20) { cap.hidden = YES; return; }
+    CGFloat cr = cf.size.height / 2.0;
+    BOOL changed = !CGRectEqualToRect(cap.frame, cf) || fabs(cap.layer.cornerRadius - cr) > 0.5;
+    cap.hidden = NO;
+    cap.layer.cornerRadius = cr;
+    if (changed) {
+        if (cap.frame.size.width < 1) {
+            cap.frame = cf;   // 首次直接落位，不做动画
+        } else {
+            [UIView animateWithDuration:0.26 delay:0
+                                options:(UIViewAnimationOptionBeginFromCurrentState |
+                                         UIViewAnimationOptionCurveEaseInOut)
+                             animations:^{ cap.frame = cf; } completion:nil];
+        }
+    }
+}
+
+static char kTTVScrollBakKey;      // v31：滚动视图原始高度/inset，便于还原
+static NSInteger gTTVExtendOK = 0; // 是否已成功延伸内容（诊断用）
+static double gTTVExtendLast = 0;  // 上次扫描时间（节流，避免每帧全树遍历）
+
+// v31：把页面滚动内容延伸到底栏之下 —— 这是「液态玻璃能看到折射」的唯一前提。
+// 内容不延伸时，玻璃后面永远是页面白底，玻璃再真也只能是一块白板（这就是图2 的病根）。
+// 只处理：宽度 ≥ 全屏85%、底边贴近底栏顶 ±24 的 UIScrollView，绝不碰底栏内部的滚动视图。
+static void TTVRestoreExtendedContent(void) {
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:w];
+        NSInteger seen = 0;
+        while (stack.count && seen < 4000) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            seen++;
+            NSDictionary *bak = objc_getAssociatedObject(v, &kTTVScrollBakKey);
+            if (bak && [v isKindOfClass:[UIScrollView class]]) {
+                UIScrollView *sv = (UIScrollView *)v;
+                CGRect f = sv.frame;
+                f.size.height = [bak[@"h"] doubleValue];
+                sv.frame = f;
+                sv.contentInset = [bak[@"inset"] UIEdgeInsetsValue];
+                sv.scrollIndicatorInsets = [bak[@"inset"] UIEdgeInsetsValue];
+                objc_setAssociatedObject(v, &kTTVScrollBakKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            [stack addObjectsFromArray:v.subviews];
+        }
+    }
+    gTTVExtendOK = 0;
+}
+
+static void TTVExtendContentUnderBar(UIView *bar) {
+    if (!bar) return;
+    UIWindow *win = bar.window;
+    if (!win) return;
+    if (!FeatOn(FeatTabGlass)) { TTVRestoreExtendedContent(); return; }
+    CGRect barWin = [bar convertRect:bar.bounds toView:win];
+    CGFloat winH = win.bounds.size.height;
+    CGFloat winW = win.bounds.size.width;
+    if (barWin.origin.y < winH * 0.5) return;
+
+    // 节流：已经延伸成功的话，0.6 秒内不再全树扫描（autolayout 复位时会自动重跑）
+    double now = [NSDate timeIntervalSinceReferenceDate];
+    if (gTTVExtendOK == 1 && now - gTTVExtendLast < 0.6) return;
+    gTTVExtendLast = now;
+
+    UIScrollView *target = nil;
+    CGFloat best = 0;
+    NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
+    NSInteger seen = 0;
+    while (stack.count && seen < 4000) {
+        UIView *v = stack.lastObject; [stack removeLastObject];
+        seen++;
+        if (v != bar && ![v isDescendantOfView:bar] && [v isKindOfClass:[UIScrollView class]]) {
+            CGRect fw = [v convertRect:v.bounds toView:win];
+            if (fw.size.width >= winW * 0.85 && fw.size.height > 80 &&
+                fabs(CGRectGetMaxY(fw) - barWin.origin.y) <= 24) {
+                if (fw.size.height >= best) { best = fw.size.height; target = (UIScrollView *)v; }
+            }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    if (!target) return;
+
+    CGRect fw = [target convertRect:target.bounds toView:win];
+    CGFloat delta = winH - CGRectGetMaxY(fw);
+    if (delta < 2) return;                       // 已经延伸过
+
+    NSDictionary *bak = objc_getAssociatedObject(target, &kTTVScrollBakKey);
+    if (!bak) {
+        bak = @{@"h": @(target.frame.size.height),
+                @"inset": [NSValue valueWithUIEdgeInsets:target.contentInset]};
+        objc_setAssociatedObject(target, &kTTVScrollBakKey, bak, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    CGRect f = target.frame;
+    f.size.height = [bak[@"h"] doubleValue] + delta;
+    target.frame = f;
+    UIEdgeInsets oi = [bak[@"inset"] UIEdgeInsetsValue];
+    UIEdgeInsets ni = oi;
+    ni.bottom += delta;
+    target.contentInset = ni;
+    target.scrollIndicatorInsets = ni;
+    if (gTTVExtendOK == 0) {
+        gTTVExtendOK = 1;
+        TLog(ChGlass, @"内容延伸：%@ 补 %.1fpt · 高 %.1f→%.1f · inset底 %.1f→%.1f（玻璃下方有内容可折射了）",
+             NSStringFromClass([target class]), delta,
+             [bak[@"h"] doubleValue], f.size.height, oi.bottom, ni.bottom);
+    }
+}
+
 // 保证 bar 上有且仅有一个玻璃岛，且永远压在图标之下。返回是否做了改动。
 static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
     if (!bar) return NO;
@@ -3078,14 +3235,13 @@ static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
             TLog(ChGlass, @"开关关闭：移除 %@ 上的玻璃岛", bn);
         }
         TTVHideSystemBarBackground(bar, NO);
+        TTVRestoreExtendedContent();
         return NO;
     }
     TTVHideSystemBarBackground(bar, YES);
 
-    // v30 修复（这是 305 条日志刷屏的根因）：
-    // v29 把玻璃改成了「外层 UIView 容器 + 内层 UIVisualEffectView」，
-    // 但有效性判断还写着 glass 必须自己就是 UIVisualEffectView → 永远判失效 → 每轮布局都重建一次。
-    // 现在只认「标记正确 + 仍挂在 bar 上」，重建只发生在开关切换或底栏换实例时。
+    // v30 修复（305 条日志刷屏的根因）：有效性判断必须认「容器 + 标记 + 挂在 bar 上」，
+    // 不能再要求玻璃自己就是 UIVisualEffectView，否则每轮布局都重建一次。
     UIView *box = objc_getAssociatedObject(bar, &kTTVTabGlassMark);
     BOOL ok = box && box.tag == kTTVTabGlassTag && box.superview == bar;
     if (!ok) {
@@ -3095,14 +3251,13 @@ static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
         box.backgroundColor = [UIColor clearColor];
         box.userInteractionEnabled = NO;
         box.tag = kTTVTabGlassTag;
-        box.layer.cornerRadius = 22;
         box.layer.cornerCurve = kCACornerCurveContinuous;
         box.layer.masksToBounds = NO;                    // 阴影要画到岛外
         box.layer.shadowColor = [UIColor blackColor].CGColor;
-        box.layer.shadowOpacity = 0.16;
-        box.layer.shadowRadius = 16;
-        box.layer.shadowOffset = CGSizeMake(0, 6);
-        box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:box.bounds cornerRadius:22].CGPath;
+        box.layer.shadowOpacity = 0.12;
+        box.layer.shadowRadius = 14;
+        box.layer.shadowOffset = CGSizeMake(0, 4);
+        TTVSetIslandRadius(box, rf.size.height / 2.0);
 
         // ① 玻璃材质层（原生 UIGlassEffect / 磨砂降级），自己裁圆角
         UIVisualEffectView *ev = [[UIVisualEffectView alloc] initWithEffect:TTVTabGlassEffect()];
@@ -3110,61 +3265,57 @@ static BOOL TTVEnsureTabGlassOnBar(UIView *bar) {
         ev.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         ev.userInteractionEnabled = NO;
         ev.tag = kTTVTabGlassTag + 1;
-        ev.layer.cornerRadius = 22;
         ev.layer.cornerCurve = kCACornerCurveContinuous;
         ev.layer.masksToBounds = YES;
         [box addSubview:ev];
 
-        // ② 极淡冷灰渐变：白底上纯玻璃看不出形体，加这一层「岛」才有体积感
+        // ② 极淡白雾：只给玻璃一点存在感（alpha 0.10）。
+        // 参考规范明令禁止紫/蓝渐变、霓虹、彩色光斑 —— 玻璃的通透必须靠「折射下方内容」，不靠染色。
         UIView *tint = [[UIView alloc] initWithFrame:box.bounds];
         tint.userInteractionEnabled = NO;
         tint.tag = kTTVTabGlassTag + 2;
         tint.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        tint.layer.cornerRadius = 22;
         tint.layer.cornerCurve = kCACornerCurveContinuous;
         tint.layer.masksToBounds = YES;
-        CAGradientLayer *g = [CAGradientLayer layer];
-        g.frame = tint.bounds;
-        // 冷调淡雾：玻璃在白底上本来几乎没有形体，这一层给出「一块玻璃」的体积与冷色倾向
-        g.colors = @[(id)[UIColor colorWithRed:0.97 green:0.98 blue:1.00 alpha:0.55].CGColor,
-                     (id)[UIColor colorWithRed:0.85 green:0.88 blue:0.95 alpha:0.45].CGColor];
-        g.startPoint = CGPointMake(0.5, 0.0);
-        g.endPoint = CGPointMake(0.5, 1.0);
-        [tint.layer addSublayer:g];
+        tint.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
         [box addSubview:tint];
 
-        // ③ 边缘高光描边：玻璃那圈亮边，是「液态玻璃」最关键的视觉特征
+        // ③ 边缘高光描边：玻璃那圈亮边
         UIView *edge = [[UIView alloc] initWithFrame:box.bounds];
         edge.userInteractionEnabled = NO;
         edge.backgroundColor = [UIColor clearColor];
         edge.tag = kTTVTabGlassTag + 3;
         edge.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        edge.layer.cornerRadius = 22;
         edge.layer.cornerCurve = kCACornerCurveContinuous;
-        edge.layer.borderWidth = 0.8;
-        edge.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.80].CGColor;
+        edge.layer.borderWidth = 0.6;
+        edge.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.70].CGColor;
         edge.layer.masksToBounds = YES;
         [box addSubview:edge];
 
         objc_setAssociatedObject(bar, &kTTVTabGlassMark, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         NSUInteger at = bar.subviews.count > 1 ? 1 : bar.subviews.count;
         [bar insertSubview:box atIndex:at];
-        TLog(ChGlass, @"已装玻璃岛：bar=%@ 岛=%@ bar=%@ 位=%lu 材质=%@",
-             bn, NSStringFromCGRect(rf), NSStringFromCGRect(bar.bounds), (unsigned long)at, gTTVGlassHow);
+        TLog(ChGlass, @"已装玻璃岛：bar=%@ 岛=%@ bar=%@ 位=%lu 圆角=%.1f 材质=%@",
+             bn, NSStringFromCGRect(rf), NSStringFromCGRect(bar.bounds), (unsigned long)at,
+             rf.size.height / 2.0, gTTVGlassHow);
     } else {
-        // 层级：保持 index 1（系统背景之上、图标按钮之下）
         NSUInteger cur = [bar.subviews indexOfObject:box];
-        if (cur != NSNotFound && cur > 1) {
-            [bar insertSubview:box atIndex:1];
-        }
+        if (cur != NSNotFound && cur > 1) [bar insertSubview:box atIndex:1];
     }
-    // 帧校正：只有真变了才改（避免 layout 递归 / 日志刷屏）
+    // 帧/圆角校正：只有真变了才改（避免 layout 递归 / 日志刷屏）
     CGRect gf = TTVGlassFloatRect(bar);
     if (!CGRectEqualToRect(box.frame, gf)) {
         box.frame = gf;
-        box.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:box.bounds cornerRadius:22].CGPath;
+        TTVSetIslandRadius(box, gf.size.height / 2.0);
+        for (UIView *sub in box.subviews) {
+            if (sub.tag >= kTTVTabGlassTag + 1 && sub.tag <= kTTVTabGlassTag + 3)
+                sub.frame = box.bounds;
+        }
     }
     if (box.userInteractionEnabled) box.userInteractionEnabled = NO;
+    // v31：选中胶囊 + 页面内容延伸到底栏下方
+    @try { TTVUpdateSelectionCapsule(bar, box); } @catch (NSException *e) {}
+    @try { TTVExtendContentUnderBar(bar); } @catch (NSException *e) {}
     return YES;
 }
 
@@ -3313,15 +3464,17 @@ static void TTVGlassDiag(void) {
                      [v isKindOfClass:[UITabBar class]] ? @"是" : @"否-自定义",
                      (unsigned long)v.subviews.count, glassState);
                 // v30：岛体三件套（材质 / 渐变 / 高光边）是否齐全 + 系统底色是否让开
-                BOOL hasEv = NO, hasTint = NO, hasEdge = NO;
+                BOOL hasEv = NO, hasTint = NO, hasEdge = NO, hasCap = NO;
                 for (UIView *sb in glass.subviews) {
                     if (sb.tag == kTTVTabGlassTag + 1) hasEv = YES;
                     if (sb.tag == kTTVTabGlassTag + 2) hasTint = YES;
                     if (sb.tag == kTTVTabGlassTag + 3) hasEdge = YES;
+                    if (sb.tag == kTTVTabGlassTag + 4) hasCap = !sb.hidden;
                 }
                 NSDictionary *bak = objc_getAssociatedObject(v, &kTTVBarBakKey);
-                TLog(ChGlass, @"    岛体：材质层=%@ 渐变=%@ 高光边=%@ 圆角=22 材质来源=%@",
-                     hasEv ? @"有" : @"缺", hasTint ? @"有" : @"缺", hasEdge ? @"有" : @"缺", gTTVGlassHow);
+                TLog(ChGlass, @"    岛体：材质层=%@ 淡雾=%@ 高光边=%@ 选中胶囊=%@ 圆角=%.1f 材质来源=%@",
+                     hasEv ? @"有" : @"缺", hasTint ? @"有" : @"缺", hasEdge ? @"有" : @"缺",
+                     hasCap ? @"有" : @"无", glass.layer.cornerRadius, gTTVGlassHow);
                 TLog(ChGlass, @"    系统底色：bar自体%@ · 已隐藏背景层=%lu（关开关原样还原）",
                      (v.backgroundColor && CGColorGetAlpha(v.backgroundColor.CGColor) > 0.01) ? @"未置透明" : @"已透明",
                      (unsigned long)[(NSArray *)bak[@"hidden"] count]);
@@ -3347,9 +3500,10 @@ static void TTVGlassDiag(void) {
     if (barIdx == 0) TLog(ChGlass, @"[注意] 没找到任何底栏视图 → 这就是没生效的原因：类名不匹配或底栏还没加载");
     else if (!gFeatHook[FeatTabGlass]) TLog(ChGlass, @"[注意] 找到底栏但 hook=0 → layoutSubviews 没接管，只能靠周期扫描");
     else TLog(ChGlass, @"结论：底栏存在且 hook 已装；若仍看不到玻璃，检查上面玻璃层状态/位置/效果类型");
-    TLog(ChGlass, @"版本=v30 · 已清理v28误插=%ld · 悬浮圆角=22 · 系统白底应隐藏 · 材质=%@",
+    TLog(ChGlass, @"内容延伸（决定能不能真折射）：%@", gTTVExtendOK ? @"已延伸，内容在玻璃下方滚动" : @"未延伸 → 玻璃后面是白底，只能是白板");
+    TLog(ChGlass, @"版本=v31 · 已清理v28误插=%ld · 圆角=高度/2 · 无彩色渐变 · 材质=%@",
          (long)gStrayCleaned, gTTVGlassHow);
-    TLog(ChGlass, @"自检三问：①岛体三件套是否都『有』 ②材质是否『磨砂降级』 ③系统底色是否『已透明』");
+    TLog(ChGlass, @"自检三问：①材质层/淡雾/高光边/选中胶囊是否齐 ②材质是否『磨砂降级』 ③内容延伸是否『已延伸』");
     TLog(ChGlass, @"========== Tab玻璃诊断 结束 ==========");
 }
 
@@ -7454,7 +7608,7 @@ static void WalletMysteryOff(void) {
 
 #pragma mark - 入口
 
-static const NSInteger kBuildNo = 30;
+static const NSInteger kBuildNo = 31;
 
 
 #pragma mark - v20 主页数字直写 / 侧边栏入口
